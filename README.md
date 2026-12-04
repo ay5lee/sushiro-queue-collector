@@ -115,11 +115,12 @@ See [`.env.example`](.env.example). Important knobs:
 
 The `predictor` service trains a quantile `HistGradientBoostingRegressor` (`minutes_per_group` target + conformal calibration) on your Postgres `queue_snapshots` and serves live **P20 / P50 / P80** wait estimates and personal ticket ETAs.
 
-- **Web dashboard:** `http://<host>:8123/` (filter stores, tap any store to enter your walk-in ticket number)
+- **Web dashboard:** `http://<host>:8123/` (filter stores, tap any store to **Plan a Visit** or check your walk-in ticket number)
 - **JSON API:**
   - `GET /stores` — all active stores with live predicted wait vs. app estimate
   - `GET /stores/{store_id}/predict` — walk-in wait if joining now
   - `GET /stores/{store_id}/predict?ticket=120` — personal ticket-holder ETA in HKT
+  - `GET /stores/{store_id}/plan?target_time=19:30&day=sat` — **Visit Planner**: recommends when to take a ticket + daily wait curve
   - `GET /health` — model status, training dates, and calibration metrics
   - `POST /retrain` — trigger a manual background retrain
 - **Auto-retrain:** Trains automatically on cold start if `models/wait_model.joblib` is missing, and retrains nightly at `03:00` HKT (`RETRAIN_HOUR_HK`).

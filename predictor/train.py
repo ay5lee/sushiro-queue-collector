@@ -34,6 +34,7 @@ from .labels import (
     to_hk,
     wait_bucket,
 )
+from .planner import build_visit_profiles
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -190,8 +191,10 @@ def train_production_bundle(
             "cal_p80_cov_pct": round(float(np.mean(y_cal <= cal_p80)) * 100.0, 1),
         }
 
+    visit_profiles = build_visit_profiles(points)
+
     bundle: dict[str, Any] = {
-        "version": 2,
+        "version": 3,
         "target_mode": target_mode,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "fit_dates": fit_dates,
@@ -204,6 +207,7 @@ def train_production_bundle(
         "models": models,
         "conformal": conformal,
         "cal_metrics": cal_metrics,
+        "visit_profiles": visit_profiles,
     }
 
     if output_path is not None:

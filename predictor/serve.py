@@ -26,6 +26,7 @@ from .features import (
     build_feature_rows_for_store_day,
 )
 from .labels import HK_TZ, SnapshotPoint, to_hk
+from .planner import DAY_NAME_TO_WEEKDAY, parse_hhmm, plan_visit
 from .train import _load_dotenv_database_url, predict_quantiles, train_production_bundle
 
 logger = logging.getLogger("predictor.serve")
@@ -368,8 +369,9 @@ def create_app() -> Any:
                 logger.warning("Failed to load %s (%s); will retrain", state.model_path, exc)
 
         bg_tasks: list[asyncio.Task[Any]] = []
-        if state.bundle is None:
-            bg_tasks.append(asyncio.create_task(state.retrain_now(reason="cold_start")))
+        if state.bundle is None or "visit_profiles" not in state.bundle:
+            reason = "cold_start" if state.bundle is None else "upgrade_visit_profiles"
+            bg_tasks.append(asyncio.create_task(state.retrain_now(reason=reason)))
         if state.retrain_enabled:
             bg_tasks.append(asyncio.create_task(_nightly_retrain_loop()))
 
@@ -498,6 +500,86 @@ def create_app() -> Any:
             model_ready=bundle is not None,
         )
 
+    @app.get("/stores/{store_id}/plan")
+    def plan_store_visit(
+        store_id: str,
+        target_time: str = Query(
+            ...,
+            description="Desired seating/call time in HKT (HH:MM, e.g. 19:30)",
+        ),
+        day: str = Query(
+            default="today",
+            description="Day of week: today, mon..sun, or 0..6 (Mon=0, Sun=6)",
+        ),
+    ) -> dict[str, Any]:
+        stores = {s["store_id"]: s for s in _fetch_active_stores(state.pool)}
+        if store_id not in stores:
+            raise HTTPException(status_code=404, detail=f"Store {store_id} not found")
+
+        now_hk = datetime.now(HK_TZ)
+        day_norm = day.strip().lower()
+        is_today = day_norm in {"", "today"}
+        if is_today:
+            weekday = now_hk.weekday()
+        elif day_norm in DAY_NAME_TO_WEEKDAY:
+            weekday = DAY_NAME_TO_WEEKDAY[day_norm]
+        elif day_norm.isdigit() and 0 <= int(day_norm) <= 6:
+            weekday = int(day_norm)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid day. Use 'today', 'mon'..'sun', or 0..6.",
+            )
+
+        try:
+            parse_hhmm(target_time)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        bundle = state.bundle
+        profiles = bundle.get("visit_profiles") if bundle else None
+        if not profiles:
+            return {
+                "store_id": store_id,
+                "name_en": stores[store_id].get("name_en"),
+                "name_zh": stores[store_id].get("name_zh"),
+                "state": "model_not_ready",
+                "plan": None,
+            }
+
+        plan = plan_visit(
+            profiles,
+            store_id=store_id,
+            target_time_hhmm=target_time,
+            weekday=weekday,
+        )
+        if plan is None:
+            return {
+                "store_id": store_id,
+                "name_en": stores[store_id].get("name_en"),
+                "name_zh": stores[store_id].get("name_zh"),
+                "state": "insufficient_history",
+                "plan": None,
+            }
+
+        take_now_warning = False
+        if is_today:
+            rec_min = parse_hhmm(plan["recommended_ticket_time_hkt"])
+            now_min = now_hk.hour * 60 + now_hk.minute
+            if rec_min <= now_min:
+                take_now_warning = True
+
+        return {
+            "store_id": store_id,
+            "name_en": stores[store_id].get("name_en"),
+            "name_zh": stores[store_id].get("name_zh"),
+            "region": stores[store_id].get("region"),
+            "state": "ok",
+            "is_today": is_today,
+            "take_now_warning": take_now_warning,
+            "plan": plan,
+        }
+
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> str:
         return _DASHBOARD_HTML
@@ -510,19 +592,22 @@ _DASHBOARD_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>HK Sushiro Live Wait Predictor</title>
+  <title>HK Sushiro Live Wait Predictor & Visit Planner</title>
   <style>
-    :root { --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc; --accent: #f97316; --good: #22c55e; --border: #334155; }
+    :root { --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc; --accent: #f97316; --good: #22c55e; --warn: #eab308; --border: #334155; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
-    .wrap { max-width: 820px; margin: 0 auto; }
+    .wrap { max-width: 860px; margin: 0 auto; }
     h1 { font-size: 1.35rem; margin: 0 0 4px; }
     .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 16px; }
-    .controls { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-    input { background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 10px 12px; border-radius: 8px; font-size: 0.95rem; }
-    #search { flex: 1; min-width: 180px; }
-    #ticketBox { background: var(--card); border: 1px solid var(--accent); border-radius: 10px; padding: 14px; margin-bottom: 16px; display: none; }
-    .btn { background: var(--accent); color: #fff; border: 0; padding: 10px 14px; border-radius: 8px; font-weight: 600; cursor: pointer; }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; align-items: center; }
+    input, select { background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 9px 11px; border-radius: 8px; font-size: 0.92rem; }
+    #search { flex: 1; min-width: 180px; background: var(--card); }
+    #storePanel { background: var(--card); border: 1px solid var(--accent); border-radius: 12px; padding: 14px; margin-bottom: 16px; display: none; }
+    .tabs { display: flex; gap: 8px; margin: 10px 0 12px; }
+    .tab { background: #334155; color: var(--text); border: 0; padding: 7px 12px; border-radius: 7px; font-size: 0.85rem; font-weight: 600; cursor: pointer; }
+    .tab.active { background: var(--accent); color: #fff; }
+    .btn { background: var(--accent); color: #fff; border: 0; padding: 9px 14px; border-radius: 8px; font-weight: 600; cursor: pointer; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 10px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; cursor: pointer; transition: border-color .15s; }
     .card:hover { border-color: var(--accent); }
@@ -532,23 +617,58 @@ _DASHBOARD_HTML = """<!doctype html>
     .big { font-size: 1.35rem; font-weight: 700; color: var(--good); }
     .pill { font-size: 0.75rem; color: var(--muted); }
     .app-diff { font-size: 0.78rem; color: var(--muted); margin-top: 6px; border-top: 1px solid var(--border); padding-top: 6px; }
+    .plan-hl { font-size: 1.05rem; margin-bottom: 8px; line-height: 1.5; }
+    .warn { color: var(--warn); font-weight: 600; margin-bottom: 6px; }
+    .chart { display: flex; align-items: flex-end; gap: 3px; height: 84px; margin-top: 10px; padding-top: 14px; border-top: 1px solid var(--border); }
+    .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end; }
+    .bar { width: 100%; background: #475569; border-radius: 3px 3px 0 0; min-height: 2px; transition: background .15s; }
+    .bar.rec { background: var(--accent); }
+    .bar-lbl { font-size: 0.62rem; color: var(--muted); margin-top: 3px; }
   </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>🍣 HK Sushiro Live Wait Predictor</h1>
+  <h1>🍣 HK Sushiro Wait Predictor & Visit Planner</h1>
   <div class="sub" id="status">Loading live store data…</div>
 
-  <div id="ticketBox">
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+  <div id="storePanel">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
       <strong id="selStoreName"></strong>
-      <button class="btn" style="background:#334155;padding:4px 10px;" onclick="closeTicket()">✕</button>
+      <button class="btn" style="background:#334155;padding:4px 10px;" onclick="closePanel()">✕</button>
     </div>
-    <div class="controls" style="margin-bottom:8px;">
-      <input id="ticketInput" type="number" min="1" max="999" placeholder="Your ticket # (e.g. 120)" />
-      <button class="btn" onclick="checkTicket()">Check ETA</button>
+
+    <div class="tabs">
+      <button id="tabPlan" class="tab active" onclick="switchTab('plan')">📅 Plan a Visit</button>
+      <button id="tabTicket" class="tab" onclick="switchTab('ticket')">🎫 Check My Ticket</button>
     </div>
-    <div id="ticketResult" class="sub" style="margin:0;color:var(--text);"></div>
+
+    <div id="panePlan">
+      <div class="controls" style="margin-bottom:8px;">
+        <label class="pill">Eat at:</label>
+        <input id="planTime" type="time" value="19:30" />
+        <select id="planDay">
+          <option value="today">Today</option>
+          <option value="mon">Monday</option>
+          <option value="tue">Tuesday</option>
+          <option value="wed">Wednesday</option>
+          <option value="thu">Thursday</option>
+          <option value="fri">Friday</option>
+          <option value="sat">Saturday</option>
+          <option value="sun">Sunday</option>
+        </select>
+        <button class="btn" onclick="runPlan()">When to get ticket?</button>
+      </div>
+      <div id="planResult" class="sub" style="margin:0;color:var(--text);"></div>
+      <div id="planChart" class="chart" style="display:none;"></div>
+    </div>
+
+    <div id="paneTicket" style="display:none;">
+      <div class="controls" style="margin-bottom:8px;">
+        <input id="ticketInput" type="number" min="1" max="999" placeholder="Your ticket # (e.g. 120)" />
+        <button class="btn" onclick="checkTicket()">Check ETA</button>
+      </div>
+      <div id="ticketResult" class="sub" style="margin:0;color:var(--text);"></div>
+    </div>
   </div>
 
   <div class="controls">
@@ -569,7 +689,7 @@ async function loadStores() {
   allStores = data.stores || [];
   document.getElementById('status').textContent =
     `${data.generated_at_hkt} · ${allStores.length} stores · ` +
-    (data.model_ready ? 'Model v2 live (click any store to enter your ticket #)' : 'Training initial model…');
+    (data.model_ready ? 'Live (tap any store to plan a visit or check your ticket #)' : 'Training model…');
   render();
 }
 
@@ -598,19 +718,65 @@ function render() {
   }).join('');
 }
 
+function switchTab(which) {
+  document.getElementById('tabPlan').classList.toggle('active', which === 'plan');
+  document.getElementById('tabTicket').classList.toggle('active', which === 'ticket');
+  document.getElementById('panePlan').style.display = which === 'plan' ? 'block' : 'none';
+  document.getElementById('paneTicket').style.display = which === 'ticket' ? 'block' : 'none';
+}
+
 function selectStore(id) {
   selectedStore = allStores.find(s => s.store_id === id);
   if (!selectedStore) return;
   document.getElementById('selStoreName').textContent =
     `${selectedStore.name_zh || ''} (${selectedStore.name_en || id}) — Now calling #${selectedStore.called_number ?? '?'}`;
-  document.getElementById('ticketBox').style.display = 'block';
+  document.getElementById('storePanel').style.display = 'block';
   document.getElementById('ticketResult').textContent = 'Enter your walk-in ticket number to estimate when you will be called.';
-  document.getElementById('ticketInput').focus();
+  runPlan();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function closeTicket() {
+function closePanel() {
   selectedStore = null;
-  document.getElementById('ticketBox').style.display = 'none';
+  document.getElementById('storePanel').style.display = 'none';
+}
+
+async function runPlan() {
+  if (!selectedStore) return;
+  const target = document.getElementById('planTime').value || '19:30';
+  const day = document.getElementById('planDay').value || 'today';
+  const res = await fetch(`/stores/${selectedStore.store_id}/plan?target_time=${encodeURIComponent(target)}&day=${encodeURIComponent(day)}`);
+  const d = await res.json();
+  const el = document.getElementById('planResult');
+  const chart = document.getElementById('planChart');
+  if (!d.plan) {
+    el.textContent = `Status: ${d.state} (retraining with visit profiles…)`;
+    chart.style.display = 'none';
+    return;
+  }
+  const p = d.plan;
+  const warn = d.take_now_warning
+    ? `<div class="warn">⚡ That ticket time has already passed today — grab a ticket NOW!</div>`
+    : '';
+  el.innerHTML = warn +
+    `<div class="plan-hl">Take a ticket around <strong style="color:var(--accent);font-size:1.2rem;">${p.recommended_ticket_time_hkt} HKT</strong> ` +
+    `(expected wait <strong>~${Math.round(p.expected_wait.p50_min)} min</strong>) to be called around <strong>${p.expected_call_time_hkt.p50} HKT</strong>.</div>` +
+    `<div class="pill">Likely call window (P20–P80): ${p.expected_call_time_hkt.p20}–${p.expected_call_time_hkt.p80} HKT · ` +
+    `Wait range: ${Math.round(p.expected_wait.p20_min)}–${Math.round(p.expected_wait.p80_min)}m · ` +
+    `Based on ${p.sample_days} ${p.day_type_used} day(s) (${p.confidence} confidence)</div>`;
+
+  const maxW = Math.max(15, ...p.daily_curve.map(c => c.p50_min));
+  const recHour = p.recommended_ticket_time_hkt.slice(0, 2);
+  chart.style.display = 'flex';
+  chart.innerHTML = p.daily_curve.map((c, idx) => {
+    const h = Math.max(3, Math.round((c.p50_min / maxW) * 58));
+    const isRec = c.time_hkt.slice(0, 2) === recHour && Math.abs(parseInt(c.time_hkt.slice(3)) - parseInt(p.recommended_ticket_time_hkt.slice(3))) <= 15;
+    const lbl = idx % 2 === 0 ? c.time_hkt.slice(0, 2) : '';
+    return `<div class="bar-col" title="${c.time_hkt} HKT: ~${Math.round(c.p50_min)}m wait (P20 ${Math.round(c.p20_min)}m – P80 ${Math.round(c.p80_min)}m)">
+      <div class="bar ${isRec ? 'rec' : ''}" style="height:${h}px"></div>
+      <div class="bar-lbl">${lbl}</div>
+    </div>`;
+  }).join('');
 }
 
 async function checkTicket() {

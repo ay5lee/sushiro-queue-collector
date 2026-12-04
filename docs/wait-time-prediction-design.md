@@ -108,13 +108,24 @@ Strict **chronological splitting by HK calendar date** (never random splits, whi
 
 ---
 
-## 6. Serving API & Deployment (`predictor/serve.py`)
+## 6. Visit Planner / Future Forecast (`predictor/planner.py`)
+
+To answer *"I want to eat at Store X at 19:30 on Saturday — when should I take a ticket?"*, the nightly training job builds compact 15-minute empirical wait profiles (`visit_profiles`) stored inside `wait_model.joblib`:
+
+1. **Zero-wait inclusion**: Includes both ground-truth labeled waits (`waiting_group > 0`) **and** zero-wait open snapshots (`waiting_group == 0` as `0.0m`) so off-peak afternoons accurately forecast `0 min` wait.
+2. **Day-type segmentation**: Splits into `weekday` (Mon–Thu + Fri before 17:00 HKT) and `weekend` (Fri 17:00+ HKT + Sat–Sun), with automatic fallback to `all` when a slot is sparse, plus light `[0.2, 0.6, 0.2]` smoothing across adjacent 15-minute slots.
+3. **Ticket-time inversion**: Scans candidate ticket-taking times $t \le T_{\text{eat}}$ in 5-minute steps to find $t^*$ minimizing $|(t + p_{50}(t)) - T_{\text{eat}}|$, returning the recommended ticket time, expected P20–P80 wait/call window, confidence tier, and a 30-minute daily wait curve for visualization.
+
+---
+
+## 7. Serving API & Deployment (`predictor/serve.py`)
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /` | Mobile-friendly live dashboard (filter stores, click any store to enter a ticket number for live ETA). |
+| `GET /` | Mobile-friendly live dashboard (filter stores, tap any store to **Plan a Visit** or **Check My Ticket**). |
 | `GET /stores` | All active HK stores sorted by `waiting_group` with live P20/P50/P80 wait & HKT ETA. |
 | `GET /stores/{store_id}/predict` | Walk-in prediction for one store; pass `?ticket=120` for personal ticket-holder ETA. |
+| `GET /stores/{store_id}/plan` | Visit Planner: pass `?target_time=19:30&day=sat` (or `today`) to get recommended ticket-taking time + daily curve. |
 | `GET /health` | Model readiness, training timestamp, fit/cal date ranges, and calibration metrics. |
 | `POST /retrain` | Trigger an immediate background retrain + hot-reload. |
 
@@ -124,10 +135,10 @@ Strict **chronological splitting by HK calendar date** (never random splits, whi
 
 ---
 
-## 7. Future Roadmap
+## 8. Future Roadmap
 
 As more weeks of data accumulate:
-1. **Multi-horizon forecasting ("when should I take a ticket tonight?")**: Train direct horizon models predicting wait time at $t + 30\text{m}, t + 60\text{m}$ once 4+ weeks of weekday/weekend cycles are collected.
+1. **Same-day dynamic scaling for Visit Planner**: Adjust today's historical curve up/down based on whether today's live wait is running hotter or cooler than typical for that store and day type.
 2. **HK public holiday & weather features**: Flag HK public holidays and heavy rainstorms (which strongly alter mall dining demand).
 3. **Party-size / queue-type refinement**: Separate counter vs. booth queue dynamics if divergence appears across specific branches.
 4. **Rolling 30-day evaluation dashboard**: Log daily realized vs. predicted MAE to detect drift if Sushiro changes its app formula or store capacity.
