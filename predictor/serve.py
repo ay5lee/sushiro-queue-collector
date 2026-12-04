@@ -619,6 +619,11 @@ _DASHBOARD_HTML = """<!doctype html>
     .app-diff { font-size: 0.78rem; color: var(--muted); margin-top: 6px; border-top: 1px solid var(--border); padding-top: 6px; }
     .plan-hl { font-size: 1.05rem; margin-bottom: 8px; line-height: 1.5; }
     .warn { color: var(--warn); font-weight: 600; margin-bottom: 6px; }
+    .conf-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0 8px; }
+    .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.02em; text-transform: uppercase; }
+    .badge.high { background: rgba(34,197,94,0.18); color: #4ade80; border: 1px solid rgba(34,197,94,0.45); }
+    .badge.medium { background: rgba(234,179,8,0.18); color: #facc15; border: 1px solid rgba(234,179,8,0.45); }
+    .badge.low { background: rgba(239,68,68,0.18); color: #f87171; border: 1px solid rgba(239,68,68,0.45); }
     .chart { display: flex; align-items: flex-end; gap: 3px; height: 84px; margin-top: 10px; padding-top: 14px; border-top: 1px solid var(--border); }
     .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end; }
     .bar { width: 100%; background: #475569; border-radius: 3px 3px 0 0; min-height: 2px; transition: background .15s; }
@@ -758,12 +763,15 @@ async function runPlan() {
   const warn = d.take_now_warning
     ? `<div class="warn">⚡ That ticket time has already passed today — grab a ticket NOW!</div>`
     : '';
+  const confLvl = (p.confidence || 'low').toLowerCase();
+  const confPct = p.confidence_score_pct != null ? ` (${p.confidence_score_pct}%)` : '';
+  const confReason = p.confidence_reason || `${p.sample_days} ${p.day_type_used} day(s)`;
   el.innerHTML = warn +
     `<div class="plan-hl">Take a ticket around <strong style="color:var(--accent);font-size:1.2rem;">${p.recommended_ticket_time_hkt} HKT</strong> ` +
     `(expected wait <strong>~${Math.round(p.expected_wait.p50_min)} min</strong>) to be called around <strong>${p.expected_call_time_hkt.p50} HKT</strong>.</div>` +
+    `<div class="conf-row"><span class="badge ${confLvl}">${confLvl} confidence${confPct}</span><span class="pill">${confReason}</span></div>` +
     `<div class="pill">Likely call window (P20–P80): ${p.expected_call_time_hkt.p20}–${p.expected_call_time_hkt.p80} HKT · ` +
-    `Wait range: ${Math.round(p.expected_wait.p20_min)}–${Math.round(p.expected_wait.p80_min)}m · ` +
-    `Based on ${p.sample_days} ${p.day_type_used} day(s) (${p.confidence} confidence)</div>`;
+    `Wait range: ${Math.round(p.expected_wait.p20_min)}–${Math.round(p.expected_wait.p80_min)}m</div>`;
 
   const maxW = Math.max(15, ...p.daily_curve.map(c => c.p50_min));
   const recHour = p.recommended_ticket_time_hkt.slice(0, 2);

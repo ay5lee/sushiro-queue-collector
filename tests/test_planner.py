@@ -4,7 +4,9 @@ import pytest
 
 from predictor.labels import SnapshotPoint
 from predictor.planner import (
+    backtest_visit_planner,
     build_visit_profiles,
+    compute_plan_confidence,
     day_type_for,
     parse_hhmm,
     plan_visit,
@@ -83,3 +85,43 @@ def test_visit_planner_inverts_dinner_wait_and_respects_zero_wait_afternoon():
 def test_visit_planner_unknown_store_returns_none():
     profiles = build_visit_profiles([])
     assert plan_visit(profiles, store_id="999", target_time_hhmm="19:30", weekday=5) is None
+
+
+def test_compute_plan_confidence_levels():
+    high = compute_plan_confidence(sample_days=7, spread_min=8.0, day_type_used="weekday")
+    assert high["level"] == "high"
+    assert high["score_pct"] >= 70
+
+    med = compute_plan_confidence(sample_days=3, spread_min=20.0, day_type_used="weekend")
+    assert med["level"] == "medium"
+
+    low = compute_plan_confidence(sample_days=1, spread_min=40.0, day_type_used="weekend")
+    assert low["level"] == "low"
+    assert low["score_pct"] < 45
+
+
+def test_backtest_visit_planner_on_held_out_day():
+    def _make_saturday(year: int, month: int, day: int, wait_groups: int) -> list[SnapshotPoint]:
+        pts: list[SnapshotPoint] = []
+        for m in range(0, 150):
+            called = 100 + m
+            pts.append(
+                SnapshotPoint(
+                    store_id="43",
+                    polled_at=_hk(year, month, day, 18, 0) + timedelta(minutes=m),
+                    wait_minutes=wait_groups,
+                    called_number=called,
+                    waiting_group=wait_groups,
+                    queue_number=called + wait_groups,
+                    store_status="OPEN",
+                )
+            )
+        return pts
+
+    fit_pts = _make_saturday(2026, 11, 28, wait_groups=30)
+    val_pts = _make_saturday(2026, 12, 5, wait_groups=32)
+    recs = backtest_visit_planner(fit_pts, val_pts, target_step_minutes=30)
+    assert len(recs) >= 2
+    # Since fit had ~30m wait and val had ~32m wait, timing error should be tiny (~2-5m)
+    assert all(r["abs_error_min"] <= 6.0 for r in recs)
+

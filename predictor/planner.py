@@ -266,6 +266,51 @@ def _lookup_wait(
     return p20, p50, p80, dt, int(entry.get("days", 0))
 
 
+def compute_plan_confidence(
+    *,
+    sample_days: int,
+    spread_min: float,
+    day_type_used: str,
+) -> dict[str, Any]:
+    """Compute a 0-100% confidence score & level from sample support and P20-P80 spread.
+
+    - High sample_days + tight P20-P80 spread -> High confidence
+    - Few matching days OR wide day-to-day volatility -> Medium / Low confidence
+    """
+    # Data support factor: saturates smoothly toward 1.0 around 8+ matching days
+    support = min(1.0, sample_days / 8.0)
+    if day_type_used == "all":
+        support *= 0.65
+
+    # Volatility factor: half-width of [P20, P80] band; ±5m -> ~0.83, ±15m -> ~0.50, ±30m -> ~0.25
+    half_spread = max(0.0, spread_min / 2.0)
+    stability = 1.0 / (1.0 + (half_spread / 15.0))
+
+    raw_score = 0.55 * support + 0.45 * stability
+    score_pct = max(10, min(98, int(round(raw_score * 100))))
+
+    if score_pct >= 70 and sample_days >= 4:
+        level = "high"
+    elif score_pct >= 45 and sample_days >= 2:
+        level = "medium"
+    else:
+        level = "low"
+
+    if half_spread <= 6.0:
+        spread_desc = f"tight ±{round(half_spread)}m spread"
+    elif half_spread <= 15.0:
+        spread_desc = f"moderate ±{round(half_spread)}m spread"
+    else:
+        spread_desc = f"wide ±{round(half_spread)}m spread"
+
+    day_label = f"{sample_days} {day_type_used} day" + ("s" if sample_days != 1 else "")
+    return {
+        "level": level,
+        "score_pct": score_pct,
+        "reason": f"{day_label} · {spread_desc}",
+    }
+
+
 def plan_visit(
     profiles: dict[str, Any],
     *,
@@ -310,12 +355,11 @@ def plan_visit(
         t += 5
 
     p20, p50, p80, dt_used, sample_days = best_tuple
-    if sample_days >= 5:
-        confidence = "high"
-    elif sample_days >= 2:
-        confidence = "medium"
-    else:
-        confidence = "low"
+    conf = compute_plan_confidence(
+        sample_days=sample_days,
+        spread_min=max(0.0, p80 - p20),
+        day_type_used=dt_used,
+    )
 
     # Build a clean 30-minute curve across the day for UI visualization
     curve: list[dict[str, Any]] = []
@@ -338,7 +382,9 @@ def plan_visit(
         "weekday": weekday,
         "day_type_used": dt_used,
         "sample_days": sample_days,
-        "confidence": confidence,
+        "confidence": conf["level"],
+        "confidence_score_pct": conf["score_pct"],
+        "confidence_reason": conf["reason"],
         "recommended_ticket_time_hkt": format_hhmm(best_t),
         "expected_wait": {
             "p20_min": round(p20, 1),
@@ -352,3 +398,96 @@ def plan_visit(
         },
         "daily_curve": curve,
     }
+
+
+def backtest_visit_planner(
+    fit_points: Sequence[SnapshotPoint],
+    val_points: Sequence[SnapshotPoint],
+    *,
+    target_step_minutes: int = 30,
+    max_gap_minutes: float = 5.0,
+) -> list[dict[str, Any]]:
+    """Chronologically backtest Visit Planner recommendations on held-out days.
+
+    Builds visit profiles strictly from `fit_points`, then simulates a user
+    planning visits every `target_step_minutes` (11:30..21:00 HKT) on each
+    (store_id, hk_date) in `val_points`. Evaluates how early/late the user
+    would actually have been called if they took a ticket at the recommended time.
+    """
+    profiles = build_visit_profiles(fit_points, max_gap_minutes=max_gap_minutes)
+
+    val_by_store_day: dict[tuple[str, str], list[SnapshotPoint]] = defaultdict(list)
+    for pt in val_points:
+        hk_date = to_hk(pt.polled_at).strftime("%Y-%m-%d")
+        val_by_store_day[(pt.store_id, hk_date)].append(pt)
+
+    records: list[dict[str, Any]] = []
+    for (store_id, hk_date), day_pts in sorted(val_by_store_day.items()):
+        if not day_pts:
+            continue
+        weekday = to_hk(day_pts[0].polled_at).weekday()
+
+        # Build lookup of realized wait by minute-of-day on this held-out day
+        actual_by_mod: dict[int, float] = {}
+        labels, _ = build_store_day_labels(day_pts, max_gap_minutes=max_gap_minutes)
+        for lbl in labels:
+            if lbl.status == "ok" and lbl.actual_wait_min is not None:
+                actual_by_mod[lbl.hk_hour * 60 + lbl.hk_minute] = lbl.actual_wait_min
+        for pt in day_pts:
+            if pt.waiting_group == 0:
+                hk_dt = to_hk(pt.polled_at)
+                mod = hk_dt.hour * 60 + hk_dt.minute
+                actual_by_mod.setdefault(mod, 0.0)
+
+        if not actual_by_mod:
+            continue
+
+        for target_mod in range(11 * 60 + 30, 21 * 60 + 1, target_step_minutes):
+            plan = plan_visit(
+                profiles,
+                store_id=store_id,
+                target_time_hhmm=format_hhmm(target_mod),
+                weekday=weekday,
+            )
+            if plan is None:
+                continue
+
+            rec_mod = parse_hhmm(plan["recommended_ticket_time_hkt"])
+            # Find nearest actual observation within +/- 2 minutes of recommended time
+            realized_wait: float | None = None
+            for offset in (0, -1, 1, -2, 2):
+                if (rec_mod + offset) in actual_by_mod:
+                    realized_wait = actual_by_mod[rec_mod + offset]
+                    break
+            if realized_wait is None:
+                continue
+
+            actual_call_mod = rec_mod + realized_wait
+            pred_call_p20 = rec_mod + plan["expected_wait"]["p20_min"]
+            pred_call_p50 = rec_mod + plan["expected_wait"]["p50_min"]
+            pred_call_p80 = rec_mod + plan["expected_wait"]["p80_min"]
+            # Positive error = called LATER than desired target_eat_time
+            timing_error = actual_call_mod - target_mod
+
+            records.append(
+                {
+                    "store_id": store_id,
+                    "hk_date": hk_date,
+                    "weekday": weekday,
+                    "day_type": plan["day_type_used"],
+                    "target_mod": target_mod,
+                    "rec_mod": rec_mod,
+                    "confidence": plan["confidence"],
+                    "confidence_score_pct": plan["confidence_score_pct"],
+                    "expected_wait_p50": plan["expected_wait"]["p50_min"],
+                    "realized_wait": realized_wait,
+                    "timing_error_min": timing_error,
+                    "abs_error_min": abs(timing_error),
+                    "in_band": pred_call_p20 <= actual_call_mod <= pred_call_p80,
+                    "under_p80": actual_call_mod <= pred_call_p80,
+                    "pred_call_p50": pred_call_p50,
+                    "actual_call_mod": actual_call_mod,
+                }
+            )
+
+    return records
