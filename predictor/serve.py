@@ -669,6 +669,17 @@ _DASHBOARD_HTML = """<!doctype html>
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 10px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; cursor: pointer; transition: border-color .15s; }
     .card:hover { border-color: var(--accent); }
+    .card.pinned { border-color: rgba(249,115,22,0.55); background: linear-gradient(180deg, rgba(249,115,22,0.08), var(--card) 48%); }
+    .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
+    .pin-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 2px 7px; font-size: 0.78rem; cursor: pointer; line-height: 1.3; }
+    .pin-btn:hover { border-color: var(--accent); color: var(--text); }
+    .pin-btn.active { background: rgba(249,115,22,0.2); border-color: var(--accent); color: #fdba74; }
+    .stats-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin: 10px 0 12px; padding: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 9px; }
+    .stat-item { display: flex; flex-direction: column; gap: 2px; }
+    .stat-lbl { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .stat-val { font-size: 1.05rem; font-weight: 700; color: var(--text); }
+    .stat-val.good { color: var(--good); }
+    .stat-sub { font-size: 0.72rem; color: var(--muted); }
     .name { font-weight: 600; font-size: 0.95rem; }
     .meta { color: var(--muted); font-size: 0.78rem; margin: 2px 0 8px; }
     .row { display: flex; justify-content: space-between; align-items: baseline; margin-top: 4px; }
@@ -695,10 +706,15 @@ _DASHBOARD_HTML = """<!doctype html>
   <div class="sub" id="status">Loading live store data…</div>
 
   <div id="storePanel">
-    <div style="display:flex; justify-content:space-between; align-items:center;">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
       <strong id="selStoreName"></strong>
-      <button class="btn" style="background:#334155;padding:4px 10px;" onclick="closePanel()">✕</button>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <button id="selPinBtn" class="pin-btn" onclick="togglePinSelected()">☆ Pin</button>
+        <button class="btn" style="background:#334155;padding:4px 10px;" onclick="closePanel()">✕</button>
+      </div>
     </div>
+
+    <div id="selStoreStats" class="stats-strip"></div>
 
     <div class="tabs">
       <button id="tabPlan" class="tab active" onclick="switchTab('plan')">📅 Plan a Visit</button>
@@ -744,8 +760,43 @@ _DASHBOARD_HTML = """<!doctype html>
 </div>
 
 <script>
+const PIN_STORAGE_KEY = 'sushiro_pinned_stores';
 let allStores = [];
 let selectedStore = null;
+let pinnedIds = loadPinned();
+
+function loadPinned() {
+  try {
+    const raw = localStorage.getItem(PIN_STORAGE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr.map(String) : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function savePinned() {
+  try {
+    localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify([...pinnedIds]));
+  } catch (_) {}
+}
+
+function togglePin(id, ev) {
+  if (ev) ev.stopPropagation();
+  const key = String(id);
+  if (pinnedIds.has(key)) pinnedIds.delete(key);
+  else pinnedIds.add(key);
+  savePinned();
+  render();
+  if (selectedStore && selectedStore.store_id === key) {
+    renderSelectedStats();
+  }
+}
+
+function togglePinSelected() {
+  if (!selectedStore) return;
+  togglePin(selectedStore.store_id);
+}
 
 async function loadStores() {
   const statusEl = document.getElementById('status');
@@ -761,30 +812,92 @@ async function loadStores() {
     statusEl.textContent =
       `${data.generated_at_hkt} · ${allStores.length} stores · ` +
       (data.model_ready ? 'Live (tap any store to plan a visit or check your ticket #)' : 'Training initial model (check /health)…');
+    if (selectedStore) {
+      const fresh = allStores.find(s => s.store_id === selectedStore.store_id);
+      if (fresh) {
+        selectedStore = fresh;
+        renderSelectedStats();
+      }
+    }
     render();
   } catch (err) {
     statusEl.textContent = `Failed to reach /stores: ${err}`;
   }
 }
 
+function renderSelectedStats() {
+  if (!selectedStore) return;
+  const s = selectedStore;
+  document.getElementById('selStoreName').textContent =
+    `${s.name_zh || ''} (${s.name_en || s.store_id}) · ${s.region || ''}`;
+  const isPinned = pinnedIds.has(String(s.store_id));
+  const pinBtn = document.getElementById('selPinBtn');
+  pinBtn.textContent = isPinned ? '📌 Pinned' : '☆ Pin';
+  pinBtn.classList.toggle('active', isPinned);
+
+  const p = s.prediction;
+  const predMain = p ? `${Math.round(p.p50_min)} min` : '—';
+  const predSub = p && p.p50_min > 0
+    ? `P20–P80: ${Math.round(p.p20_min)}–${Math.round(p.p80_min)}m · ETA ${p.eta_p50_hkt}`
+    : (s.state === 'no_wait' ? 'No wait right now' : s.state);
+  const appVal = s.app_wait_min != null ? `${s.app_wait_min} min` : '—';
+  const calledVal = s.called_number != null ? `#${s.called_number}` : '—';
+  const wgVal = s.waiting_group != null ? `${s.waiting_group}` : '—';
+  const updatedSub = s.polled_at_hkt ? s.polled_at_hkt.slice(11, 16) + ' HKT' : '';
+
+  document.getElementById('selStoreStats').innerHTML = `
+    <div class="stat-item">
+      <span class="stat-lbl">Predicted Wait</span>
+      <span class="stat-val good">${predMain}</span>
+      <span class="stat-sub">${predSub}</span>
+    </div>
+    <div class="stat-item">
+      <span class="stat-lbl">App Estimate</span>
+      <span class="stat-val">${appVal}</span>
+      <span class="stat-sub">${updatedSub}</span>
+    </div>
+    <div class="stat-item">
+      <span class="stat-lbl">Now Calling</span>
+      <span class="stat-val">${calledVal}</span>
+      <span class="stat-sub">Walk-in queue</span>
+    </div>
+    <div class="stat-item">
+      <span class="stat-lbl">Waiting Groups</span>
+      <span class="stat-val">${wgVal}</span>
+      <span class="stat-sub">${s.store_status || ''}</span>
+    </div>`;
+}
+
 function render() {
   const q = (document.getElementById('search').value || '').toLowerCase();
   const grid = document.getElementById('grid');
-  const filtered = allStores.filter(s =>
-    (s.name_en || '').toLowerCase().includes(q) ||
-    (s.name_zh || '').toLowerCase().includes(q) ||
-    (s.region || '').toLowerCase().includes(q) ||
-    s.store_id === q
-  );
+  const filtered = allStores
+    .filter(s =>
+      (s.name_en || '').toLowerCase().includes(q) ||
+      (s.name_zh || '').toLowerCase().includes(q) ||
+      (s.region || '').toLowerCase().includes(q) ||
+      s.store_id === q
+    )
+    .sort((a, b) => {
+      const pa = pinnedIds.has(String(a.store_id)) ? 0 : 1;
+      const pb = pinnedIds.has(String(b.store_id)) ? 0 : 1;
+      if (pa !== pb) return pa - pb;
+      return 0; // preserve server's busiest-first order within each group
+    });
+
   grid.innerHTML = filtered.map(s => {
     const p = s.prediction;
+    const isPinned = pinnedIds.has(String(s.store_id));
     const main = p ? `${Math.round(p.p50_min)} min` : '—';
     const band = p && p.p50_min > 0 ? `${Math.round(p.p20_min)}–${Math.round(p.p80_min)}m · ETA ${p.eta_p50_hkt}` : (s.state === 'no_wait' ? 'No wait' : s.state);
     const app = s.app_wait_min != null ? `App says: ${s.app_wait_min}m` : 'App: —';
     const called = s.called_number != null ? `Called #${s.called_number}` : 'No queue';
     const wg = s.waiting_group != null ? `${s.waiting_group} waiting` : '';
-    return `<div class="card" onclick="selectStore('${s.store_id}')">
-      <div class="name">${s.name_zh || s.name_en || s.store_id}</div>
+    return `<div class="card ${isPinned ? 'pinned' : ''}" onclick="selectStore('${s.store_id}')">
+      <div class="card-head">
+        <div class="name">${s.name_zh || s.name_en || s.store_id}</div>
+        <button class="pin-btn ${isPinned ? 'active' : ''}" title="${isPinned ? 'Unpin store' : 'Pin store to top'}" onclick="togglePin('${s.store_id}', event)">${isPinned ? '📌' : '☆'}</button>
+      </div>
       <div class="meta">${s.name_en || ''} · ${s.region || ''}</div>
       <div class="row"><span class="big">${main}</span><span class="pill">${band}</span></div>
       <div class="app-diff">${app} · ${called}${wg ? ' · ' + wg : ''}</div>
@@ -802,8 +915,7 @@ function switchTab(which) {
 function selectStore(id) {
   selectedStore = allStores.find(s => s.store_id === id);
   if (!selectedStore) return;
-  document.getElementById('selStoreName').textContent =
-    `${selectedStore.name_zh || ''} (${selectedStore.name_en || id}) — Now calling #${selectedStore.called_number ?? '?'}`;
+  renderSelectedStats();
   document.getElementById('storePanel').style.display = 'block';
   document.getElementById('ticketResult').textContent = 'Enter your walk-in ticket number to estimate when you will be called.';
   runPlan();
