@@ -13,6 +13,11 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from typing import Sequence
 
+from .hk_holidays import (
+    is_hk_holiday_eve,
+    is_hk_public_holiday,
+    is_weekend_like,
+)
 from .labels import (
     SnapshotPoint,
     build_store_day_labels,
@@ -42,6 +47,8 @@ NUMERIC_FEATURES: tuple[str, ...] = (
     "tod_cos",
     "weekday",
     "is_weekend",
+    "is_public_holiday",
+    "is_holiday_eve",
 )
 
 ALL_FEATURES: tuple[str, ...] = NUMERIC_FEATURES + ("store_id_idx",)
@@ -195,10 +202,13 @@ def build_feature_rows_for_store_day(
             continue
 
         hk_dt = to_hk(pt.polled_at)
+        hk_d = hk_dt.date()
         hk_mod = hk_dt.hour * 60 + hk_dt.minute
         angle = 2.0 * math.pi * hk_mod / 1440.0
         weekday = hk_dt.weekday()
-        is_weekend = 1.0 if (weekday >= 5 or (weekday == 4 and hk_dt.hour >= 17)) else 0.0
+        is_weekend = 1.0 if is_weekend_like(hk_dt) else 0.0
+        is_holiday = 1.0 if is_hk_public_holiday(hk_d) else 0.0
+        is_eve = 1.0 if is_hk_holiday_eve(hk_d) else 0.0
 
         app_w = float(pt.wait_minutes) if pt.wait_minutes is not None else math.nan
         app_mpg = (app_w / wg) if (not math.isnan(app_w) and wg > 0) else math.nan
@@ -225,6 +235,8 @@ def build_feature_rows_for_store_day(
             math.cos(angle),
             float(weekday),
             is_weekend,
+            is_holiday,
+            is_eve,
         )
 
         rows.append(

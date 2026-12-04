@@ -15,7 +15,7 @@ import logging
 import os
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,12 @@ from .features import (
     build_feature_rows_for_store_day,
 )
 from .labels import HK_TZ, SnapshotPoint, to_hk
-from .planner import DAY_NAME_TO_WEEKDAY, parse_hhmm, plan_visit
+from .planner import (
+    DAY_NAME_TO_WEEKDAY,
+    compute_same_day_surge_multiplier,
+    parse_hhmm,
+    plan_visit,
+)
 from .train import _load_dotenv_database_url, predict_quantiles, train_production_bundle
 
 logger = logging.getLogger("predictor.serve")
@@ -369,8 +374,12 @@ def create_app() -> Any:
                 logger.warning("Failed to load %s (%s); will retrain", state.model_path, exc)
 
         bg_tasks: list[asyncio.Task[Any]] = []
-        if state.bundle is None or "visit_profiles" not in state.bundle:
-            reason = "cold_start" if state.bundle is None else "upgrade_visit_profiles"
+        if (
+            state.bundle is None
+            or "visit_profiles" not in state.bundle
+            or int(state.bundle.get("version", 0)) < 4
+        ):
+            reason = "cold_start" if state.bundle is None else "upgrade_to_v4"
             bg_tasks.append(asyncio.create_task(state.retrain_now(reason=reason)))
         if state.retrain_enabled:
             bg_tasks.append(asyncio.create_task(_nightly_retrain_loop()))
@@ -511,25 +520,44 @@ def create_app() -> Any:
             default="today",
             description="Day of week: today, mon..sun, or 0..6 (Mon=0, Sun=6)",
         ),
+        target_date: str | None = Query(
+            default=None,
+            alias="date",
+            description="Optional specific date YYYY-MM-DD (HK holiday & holiday-eve aware)",
+        ),
     ) -> dict[str, Any]:
         stores = {s["store_id"]: s for s in _fetch_active_stores(state.pool)}
         if store_id not in stores:
             raise HTTPException(status_code=404, detail=f"Store {store_id} not found")
 
         now_hk = datetime.now(HK_TZ)
-        day_norm = day.strip().lower()
-        is_today = day_norm in {"", "today"}
-        if is_today:
-            weekday = now_hk.weekday()
-        elif day_norm in DAY_NAME_TO_WEEKDAY:
-            weekday = DAY_NAME_TO_WEEKDAY[day_norm]
-        elif day_norm.isdigit() and 0 <= int(day_norm) <= 6:
-            weekday = int(day_norm)
+        today_hk = now_hk.date()
+        parsed_date: date | None = None
+
+        if target_date and target_date.strip():
+            try:
+                parsed_date = date.fromisoformat(target_date.strip())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail="Invalid date. Use YYYY-MM-DD."
+                ) from exc
+            weekday = parsed_date.weekday()
+            is_today = parsed_date == today_hk
         else:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid day. Use 'today', 'mon'..'sun', or 0..6.",
-            )
+            day_norm = day.strip().lower()
+            is_today = day_norm in {"", "today"}
+            if is_today:
+                parsed_date = today_hk
+                weekday = today_hk.weekday()
+            elif day_norm in DAY_NAME_TO_WEEKDAY:
+                weekday = DAY_NAME_TO_WEEKDAY[day_norm]
+            elif day_norm.isdigit() and 0 <= int(day_norm) <= 6:
+                weekday = int(day_norm)
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid day. Use 'today', 'mon'..'sun', or 0..6.",
+                )
 
         try:
             parse_hhmm(target_time)
@@ -547,11 +575,34 @@ def create_app() -> Any:
                 "plan": None,
             }
 
+        surge_mult = 1.0
+        surge_obs = 0
+        if is_today:
+            today_pts = _fetch_recent_store_points(
+                state.pool, store_id=store_id, lookback_minutes=720
+            ).get(store_id, [])
+            live_p50: float | None = None
+            if today_pts and (today_pts[-1].waiting_group or 0) > 0:
+                feat_rows = build_feature_rows_for_store_day(
+                    today_pts, include_unlabeled=True
+                )
+                if feat_rows and bundle is not None:
+                    _, live_p50, _ = _score_feature_row(bundle, feat_rows[-1])
+            surge_mult, surge_obs = compute_same_day_surge_multiplier(
+                profiles,
+                store_id=store_id,
+                today_points=today_pts,
+                today_date=today_hk,
+                live_p50_min=live_p50,
+            )
+
         plan = plan_visit(
             profiles,
             store_id=store_id,
             target_time_hhmm=target_time,
             weekday=weekday,
+            target_date=parsed_date,
+            surge_multiplier=surge_mult,
         )
         if plan is None:
             return {
@@ -576,6 +627,7 @@ def create_app() -> Any:
             "region": stores[store_id].get("region"),
             "state": "ok",
             "is_today": is_today,
+            "surge_observations": surge_obs,
             "take_now_warning": take_now_warning,
             "plan": plan,
         }
@@ -651,7 +703,7 @@ _DASHBOARD_HTML = """<!doctype html>
       <div class="controls" style="margin-bottom:8px;">
         <label class="pill">Eat at:</label>
         <input id="planTime" type="time" value="19:30" />
-        <select id="planDay">
+        <select id="planDay" onchange="document.getElementById('planDate').value=''; runPlan();">
           <option value="today">Today</option>
           <option value="mon">Monday</option>
           <option value="tue">Tuesday</option>
@@ -661,6 +713,7 @@ _DASHBOARD_HTML = """<!doctype html>
           <option value="sat">Saturday</option>
           <option value="sun">Sunday</option>
         </select>
+        <input id="planDate" type="date" title="Optional specific date (HK holiday aware)" onchange="runPlan()" />
         <button class="btn" onclick="runPlan()">When to get ticket?</button>
       </div>
       <div id="planResult" class="sub" style="margin:0;color:var(--text);"></div>
@@ -760,7 +813,11 @@ async function runPlan() {
   if (!selectedStore) return;
   const target = document.getElementById('planTime').value || '19:30';
   const day = document.getElementById('planDay').value || 'today';
-  const res = await fetch(`/stores/${selectedStore.store_id}/plan?target_time=${encodeURIComponent(target)}&day=${encodeURIComponent(day)}`);
+  const dateVal = document.getElementById('planDate').value || '';
+  const qs = dateVal
+    ? `target_time=${encodeURIComponent(target)}&date=${encodeURIComponent(dateVal)}`
+    : `target_time=${encodeURIComponent(target)}&day=${encodeURIComponent(day)}`;
+  const res = await fetch(`/stores/${selectedStore.store_id}/plan?${qs}`);
   const d = await res.json();
   const el = document.getElementById('planResult');
   const chart = document.getElementById('planChart');
@@ -773,10 +830,19 @@ async function runPlan() {
   const warn = d.take_now_warning
     ? `<div class="warn">⚡ That ticket time has already passed today — grab a ticket NOW!</div>`
     : '';
+  const holidayBanner = p.holiday_note
+    ? `<div class="warn" style="color:#38bdf8;">🎉 ${p.holiday_note}</div>`
+    : '';
+  let surgeBanner = '';
+  if (d.is_today && p.surge_multiplier && p.surge_multiplier >= 1.15) {
+    surgeBanner = `<div class="warn" style="color:#fb923c;">🔥 Today is running ~${p.surge_multiplier}× busier than usual — forecast scaled up</div>`;
+  } else if (d.is_today && p.surge_multiplier && p.surge_multiplier <= 0.85) {
+    surgeBanner = `<div class="warn" style="color:#4ade80;">😌 Today is running ~${p.surge_multiplier}× quieter than usual — forecast adjusted</div>`;
+  }
   const confLvl = (p.confidence || 'low').toLowerCase();
   const confPct = p.confidence_score_pct != null ? ` (${p.confidence_score_pct}%)` : '';
   const confReason = p.confidence_reason || `${p.sample_days} ${p.day_type_used} day(s)`;
-  el.innerHTML = warn +
+  el.innerHTML = warn + holidayBanner + surgeBanner +
     `<div class="plan-hl">Take a ticket around <strong style="color:var(--accent);font-size:1.2rem;">${p.recommended_ticket_time_hkt} HKT</strong> ` +
     `(expected wait <strong>~${Math.round(p.expected_wait.p50_min)} min</strong>) to be called around <strong>${p.expected_call_time_hkt.p50} HKT</strong>.</div>` +
     `<div class="conf-row"><span class="badge ${confLvl}">${confLvl} confidence${confPct}</span><span class="pill">${confReason}</span></div>` +

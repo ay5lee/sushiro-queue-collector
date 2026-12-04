@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from datetime import date, timedelta
 from typing import Any, Sequence
 
+from .hk_holidays import hk_holiday_name, is_hk_holiday_eve, is_hk_public_holiday
 from .labels import SnapshotPoint, build_store_day_labels, to_hk
 
 # 15-minute slots from 10:30 (630) to 22:00 (1320) -> 46 slots
@@ -59,17 +61,40 @@ def format_hhmm(minutes: int) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
-def day_type_for(weekday: int, minute_of_day: int) -> str:
-    """Map (weekday, minute_of_day) -> 'weekday' or 'weekend'.
+def day_type_for(
+    weekday: int, minute_of_day: int, hk_date: date | None = None
+) -> str:
+    """Map (weekday, minute_of_day, hk_date) -> 'weekday' or 'weekend'.
 
-    Friday dinner (>= 17:00 HKT) behaves like weekend dinner; Friday lunch
-    behaves like weekday lunch.
+    Weekend-like periods:
+      - Saturday / Sunday (all day)
+      - HK Public Holidays (all day)
+      - Friday dinner (>= 17:00 HKT)
+      - Night before a HK Public Holiday (>= 17:00 HKT)
     """
     if weekday >= 5:
         return "weekend"
-    if weekday == 4 and minute_of_day >= 17 * 60:
+    if hk_date is not None and is_hk_public_holiday(hk_date):
         return "weekend"
+    if minute_of_day >= 17 * 60:
+        if weekday == 4:
+            return "weekend"
+        if hk_date is not None and is_hk_holiday_eve(hk_date):
+            return "weekend"
     return "weekday"
+
+
+def holiday_note_for(hk_date: date | None, minute_of_day: int) -> str | None:
+    """Return a user-facing HK holiday / holiday-eve note if applicable."""
+    if hk_date is None:
+        return None
+    name = hk_holiday_name(hk_date)
+    if name:
+        return f"{name} (HK Public Holiday — using weekend forecast)"
+    if minute_of_day >= 17 * 60 and is_hk_holiday_eve(hk_date):
+        tmrw = hk_holiday_name(hk_date + timedelta(days=1)) or "Public Holiday"
+        return f"Eve of {tmrw} (HK Holiday Eve — using weekend dinner forecast)"
+    return None
 
 
 def _quantile(sorted_vals: Sequence[float], q: float) -> float:
@@ -153,6 +178,7 @@ def build_visit_profiles(
 
     for (store_id, hk_date), day_pts in by_store_day.items():
         store_ids.add(store_id)
+        hk_d = date.fromisoformat(hk_date)
 
         # 1. Ground-truth waits for waiting_group > 0
         labels, _ = build_store_day_labels(day_pts, max_gap_minutes=max_gap_minutes)
@@ -163,7 +189,7 @@ def build_visit_profiles(
             slot = _slot_index(mod)
             if slot is None:
                 continue
-            dt = day_type_for(lbl.weekday, mod)
+            dt = day_type_for(lbl.weekday, mod, hk_d)
             buckets[(store_id, dt, slot)].append(lbl.actual_wait_min)
             buckets[(store_id, "all", slot)].append(lbl.actual_wait_min)
             day_counts[(store_id, dt)].add(hk_date)
@@ -178,7 +204,7 @@ def build_visit_profiles(
             slot = _slot_index(mod)
             if slot is None:
                 continue
-            dt = day_type_for(hk_dt.weekday(), mod)
+            dt = day_type_for(hk_dt.weekday(), mod, hk_d)
             buckets[(store_id, dt, slot)].append(0.0)
             buckets[(store_id, "all", slot)].append(0.0)
             day_counts[(store_id, dt)].add(hk_date)
@@ -250,9 +276,11 @@ def _lookup_wait(
     minute_of_day: float,
     start_min: int,
     step_min: int,
+    hk_date: date | None = None,
+    surge_multiplier: float = 1.0,
 ) -> tuple[float, float, float, str, int]:
     """Return (p20, p50, p80, day_type_used, sample_days) at `minute_of_day`."""
-    dt = day_type_for(weekday, int(minute_of_day))
+    dt = day_type_for(weekday, int(minute_of_day), hk_date)
     entry = store_profile.get(dt)
     if not entry or entry.get("days", 0) == 0:
         dt = "all"
@@ -260,10 +288,77 @@ def _lookup_wait(
     if not entry:
         return 0.0, 0.0, 0.0, "none", 0
 
-    p20 = _interp_slot_curve(entry["p20"], minute_of_day, start_min, step_min)
-    p50 = _interp_slot_curve(entry["p50"], minute_of_day, start_min, step_min)
-    p80 = _interp_slot_curve(entry["p80"], minute_of_day, start_min, step_min)
+    mult = max(0.5, min(2.5, float(surge_multiplier)))
+    p20 = _interp_slot_curve(entry["p20"], minute_of_day, start_min, step_min) * mult
+    p50 = _interp_slot_curve(entry["p50"], minute_of_day, start_min, step_min) * mult
+    p80 = _interp_slot_curve(entry["p80"], minute_of_day, start_min, step_min) * mult
     return p20, p50, p80, dt, int(entry.get("days", 0))
+
+
+def compute_same_day_surge_multiplier(
+    profiles: dict[str, Any],
+    *,
+    store_id: str,
+    today_points: Sequence[SnapshotPoint],
+    today_date: date,
+    live_p50_min: float | None = None,
+    max_gap_minutes: float = 5.0,
+) -> tuple[float, int]:
+    """Compare today's observed waits against this store's historical baseline.
+
+    Uses Bayesian shrinkage toward 1.0 (prior_wait=20m) and clamps to [0.65, 2.2]
+    so genuine promo/surge days (like a 2x menu launch) adjust today's forecast
+    while noisy quiet periods stay near 1.0.
+    """
+    store_profile = (profiles.get("stores") or {}).get(store_id)
+    if not store_profile or not today_points:
+        return 1.0, 0
+
+    start_min = int(profiles.get("slot_start_min", SLOT_START_MIN))
+    step_min = int(profiles.get("slot_step_min", SLOT_STEP_MIN))
+    weekday = today_date.weekday()
+
+    obs_sum = 0.0
+    base_sum = 0.0
+    n_obs = 0
+
+    # 1. Completed realized waits from earlier today (sampled every 5 min to avoid autocorrelation)
+    labels, _ = build_store_day_labels(today_points, max_gap_minutes=max_gap_minutes)
+    for lbl in labels:
+        if lbl.status != "ok" or lbl.actual_wait_min is None:
+            continue
+        if lbl.hk_minute % 5 != 0:
+            continue
+        mod = lbl.hk_hour * 60 + lbl.hk_minute
+        _, base_p50, _, _, _ = _lookup_wait(
+            store_profile, weekday, float(mod), start_min, step_min, hk_date=today_date
+        )
+        if base_p50 >= 5.0 or lbl.actual_wait_min >= 10.0:
+            obs_sum += lbl.actual_wait_min
+            base_sum += max(base_p50, 5.0)
+            n_obs += 1
+
+    # 2. Latest live Model v2 prediction (weighted 3x since it reflects right now)
+    if live_p50_min is not None and today_points:
+        latest = max(today_points, key=lambda p: p.polled_at)
+        hk_dt = to_hk(latest.polled_at)
+        mod = hk_dt.hour * 60 + hk_dt.minute
+        _, base_p50, _, _, _ = _lookup_wait(
+            store_profile, weekday, float(mod), start_min, step_min, hk_date=today_date
+        )
+        if base_p50 >= 5.0 or live_p50_min >= 10.0:
+            obs_sum += 3.0 * live_p50_min
+            base_sum += 3.0 * max(base_p50, 5.0)
+            n_obs += 1
+
+    if n_obs == 0 or base_sum <= 0.0:
+        return 1.0, 0
+
+    # Bayesian shrinkage toward 1.0
+    prior_minutes = 20.0
+    ratio = (obs_sum + prior_minutes) / (base_sum + prior_minutes)
+    clamped = max(0.65, min(2.2, ratio))
+    return round(clamped, 2), n_obs
 
 
 def compute_plan_confidence(
@@ -317,6 +412,8 @@ def plan_visit(
     store_id: str,
     target_time_hhmm: str,
     weekday: int,
+    target_date: date | None = None,
+    surge_multiplier: float = 1.0,
 ) -> dict[str, Any] | None:
     """Invert expected wait curve to recommend when to take a ticket.
 
@@ -334,6 +431,7 @@ def plan_visit(
 
     target_min = parse_hhmm(target_time_hhmm)
     clamped_target = max(start_min, min(end_min - 5, target_min))
+    eff_weekday = target_date.weekday() if target_date is not None else weekday
 
     best_t = clamped_target
     best_diff = float("inf")
@@ -343,7 +441,13 @@ def plan_visit(
     t = start_min
     while t <= clamped_target:
         p20, p50, p80, dt_used, sample_days = _lookup_wait(
-            store_profile, weekday, float(t), start_min, step_min
+            store_profile,
+            eff_weekday,
+            float(t),
+            start_min,
+            step_min,
+            hk_date=target_date,
+            surge_multiplier=surge_multiplier,
         )
         call_p50 = t + p50
         diff = abs(call_p50 - clamped_target)
@@ -360,12 +464,19 @@ def plan_visit(
         spread_min=max(0.0, p80 - p20),
         day_type_used=dt_used,
     )
+    h_note = holiday_note_for(target_date, clamped_target)
 
     # Build a clean 30-minute curve across the day for UI visualization
     curve: list[dict[str, Any]] = []
     for m in range(11 * 60, 21 * 60 + 30, 30):
         c20, c50, c80, _, _ = _lookup_wait(
-            store_profile, weekday, float(m), start_min, step_min
+            store_profile,
+            eff_weekday,
+            float(m),
+            start_min,
+            step_min,
+            hk_date=target_date,
+            surge_multiplier=surge_multiplier,
         )
         curve.append(
             {
@@ -379,8 +490,11 @@ def plan_visit(
     return {
         "store_id": store_id,
         "target_eat_time_hkt": format_hhmm(clamped_target),
-        "weekday": weekday,
+        "target_date": target_date.isoformat() if target_date is not None else None,
+        "weekday": eff_weekday,
         "day_type_used": dt_used,
+        "holiday_note": h_note,
+        "surge_multiplier": round(float(surge_multiplier), 2),
         "sample_days": sample_days,
         "confidence": conf["level"],
         "confidence_score_pct": conf["score_pct"],

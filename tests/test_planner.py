@@ -125,3 +125,68 @@ def test_backtest_visit_planner_on_held_out_day():
     # Since fit had ~30m wait and val had ~32m wait, timing error should be tiny (~2-5m)
     assert all(r["abs_error_min"] <= 6.0 for r in recs)
 
+
+def test_hk_holidays_and_holiday_eve_day_type():
+    from datetime import date
+    from predictor.planner import holiday_note_for
+
+    # 2026-12-25 is Christmas Day (Friday) -> weekend ALL DAY (even at 12:30 lunch)
+    xmas = date(2026, 12, 25)
+    assert day_type_for(xmas.weekday(), parse_hhmm("12:30"), xmas) == "weekend"
+    assert "Christmas Day" in (holiday_note_for(xmas, parse_hhmm("12:30")) or "")
+
+    # 2026-12-24 is Christmas Eve (Thursday) -> weekday at lunch, weekend at dinner (>=17:00)
+    xmas_eve = date(2026, 12, 24)
+    assert day_type_for(xmas_eve.weekday(), parse_hhmm("12:30"), xmas_eve) == "weekday"
+    assert day_type_for(xmas_eve.weekday(), parse_hhmm("19:00"), xmas_eve) == "weekend"
+    assert "Eve of Christmas Day" in (holiday_note_for(xmas_eve, parse_hhmm("19:00")) or "")
+
+    # Normal Thursday (2026-12-03) -> weekday all day
+    normal_thu = date(2026, 12, 3)
+    assert day_type_for(normal_thu.weekday(), parse_hhmm("19:00"), normal_thu) == "weekday"
+    assert holiday_note_for(normal_thu, parse_hhmm("19:00")) is None
+
+
+def test_same_day_surge_multiplier_detects_2x_surge():
+    from datetime import date
+    from predictor.planner import compute_same_day_surge_multiplier
+
+    # Historical normal Tuesday (2026-11-24): 20m dinner wait
+    hist_pts = [
+        SnapshotPoint(
+            "43",
+            _hk(2026, 11, 24, 18, 0) + timedelta(minutes=m),
+            wait_minutes=20,
+            called_number=100 + m,
+            waiting_group=20,
+            queue_number=120 + m,
+            store_status="OPEN",
+        )
+        for m in range(0, 120)
+    ]
+    profiles = build_visit_profiles(hist_pts)
+
+    # Today (Wed 2026-12-02) has 2x surge: 45m wait!
+    today_pts = [
+        SnapshotPoint(
+            "43",
+            _hk(2026, 12, 2, 18, 0) + timedelta(minutes=m),
+            wait_minutes=45,
+            called_number=100 + m,
+            waiting_group=45,
+            queue_number=145 + m,
+            store_status="OPEN",
+        )
+        for m in range(0, 90)
+    ]
+    mult, n_obs = compute_same_day_surge_multiplier(
+        profiles,
+        store_id="43",
+        today_points=today_pts,
+        today_date=date(2026, 12, 2),
+        live_p50_min=45.0,
+    )
+    assert n_obs > 0
+    assert mult >= 1.5
+
+

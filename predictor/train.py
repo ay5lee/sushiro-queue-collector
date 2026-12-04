@@ -194,7 +194,7 @@ def train_production_bundle(
     visit_profiles = build_visit_profiles(points)
 
     bundle: dict[str, Any] = {
-        "version": 3,
+        "version": 4,
         "target_mode": target_mode,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "fit_dates": fit_dates,
