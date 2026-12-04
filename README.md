@@ -115,7 +115,7 @@ See [`.env.example`](.env.example). Important knobs:
 
 The `predictor` service trains a quantile `HistGradientBoostingRegressor` (`minutes_per_group` target + conformal calibration) on your Postgres `queue_snapshots` and serves live **P20 / P50 / P80** wait estimates and personal ticket ETAs.
 
-- **Web dashboard:** `http://<host>:8000/` (filter stores, tap any store to enter your walk-in ticket number)
+- **Web dashboard:** `http://<host>:8123/` (filter stores, tap any store to enter your walk-in ticket number)
 - **JSON API:**
   - `GET /stores` — all active stores with live predicted wait vs. app estimate
   - `GET /stores/{store_id}/predict` — walk-in wait if joining now

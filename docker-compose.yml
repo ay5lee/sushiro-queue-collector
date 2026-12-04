@@ -50,7 +50,7 @@ services:
       db:
         condition: service_healthy
     ports:
-      - "${PREDICTOR_PORT:-8000}:8000"
+      - "${PREDICTOR_PORT:-8123}:8000"
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://sushiro:sushiro@db:5432/sushiro_queue}
       MODEL_PATH: /app/models/wait_model.joblib

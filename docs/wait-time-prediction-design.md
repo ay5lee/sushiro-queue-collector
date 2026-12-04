@@ -120,7 +120,7 @@ Strict **chronological splitting by HK calendar date** (never random splits, whi
 
 **Docker / Portainer**:
 - Published automatically via `.github/workflows/docker-publish.yml` to `ghcr.io/ay5lee/sushiro-queue-collector-predictor:latest`.
-- Exposed on `${PREDICTOR_PORT:-8000}` in `docker-compose.yml` and `deploy/portainer-stack.yml`.
+- Exposed on `${PREDICTOR_PORT:-8123}` in `docker-compose.yml` and `deploy/portainer-stack.yml`.
 
 ---
 
