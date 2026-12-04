@@ -49,6 +49,45 @@ def format_eta_hkt(base_dt: datetime, minutes: float) -> str:
     return eta.strftime("%H:%M")
 
 
+def resolve_store_hours_info(
+    store_id: str,
+    now_utc: datetime,
+    *,
+    default_open: str = "10:30",
+    default_close: str = "22:00",
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute HK store opening hours & live open/closed status."""
+    ov = (overrides or {}).get(str(store_id))
+    open_s = default_open
+    close_s = default_close
+    fri_sat_s: str | None = None
+    if isinstance(ov, dict):
+        if isinstance(ov.get("open"), str):
+            open_s = ov["open"]
+        if isinstance(ov.get("close"), str):
+            close_s = ov["close"]
+        if isinstance(ov.get("close_fri_sat"), str):
+            fri_sat_s = ov["close_fri_sat"]
+
+    local = to_hk(now_utc)
+    eff_close_s = fri_sat_s if (local.weekday() in (4, 5) and fri_sat_s) else close_s
+    now_min = local.hour * 60 + local.minute
+    try:
+        open_min = parse_hhmm(open_s)
+        close_min = parse_hhmm(eff_close_s)
+        is_open = open_min <= now_min < close_min
+    except ValueError:
+        is_open = True
+
+    return {
+        "open": open_s,
+        "close": eff_close_s,
+        "label": f"{open_s}–{eff_close_s}",
+        "is_open_now": is_open,
+    }
+
+
 def build_prediction_payload(
     *,
     store: dict[str, Any],
@@ -58,6 +97,7 @@ def build_prediction_payload(
     quantiles: tuple[float, float, float] | None,
     now_utc: datetime,
     model_ready: bool,
+    hours: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the JSON response for a single store or ticket prediction."""
     base: dict[str, Any] = {
@@ -67,6 +107,7 @@ def build_prediction_payload(
         "region": store.get("region"),
         "latitude": store.get("latitude"),
         "longitude": store.get("longitude"),
+        "hours": hours,
         "model_ready": model_ready,
     }
     if latest is None:
@@ -307,6 +348,16 @@ class PredictorState:
         self.last_train_error: str | None = None
         self._last_retrain_date_hk: str | None = None
         self._train_lock = asyncio.Lock()
+        self.default_open_time: str = os.environ.get("DEFAULT_OPEN_TIME", "10:30")
+        self.default_close_time: str = os.environ.get("DEFAULT_CLOSE_TIME", "22:00")
+        raw_hours = os.environ.get("STORE_HOURS_JSON", "").strip()
+        try:
+            parsed_ov = json.loads(raw_hours) if raw_hours else {}
+            self.store_hours_overrides: dict[str, Any] = (
+                parsed_ov if isinstance(parsed_ov, dict) else {}
+            )
+        except ValueError:
+            self.store_hours_overrides = {}
         self.weather = HKOWeatherCache()
 
     async def retrain_now(self, reason: str) -> None:
@@ -460,6 +511,13 @@ def create_app() -> Any:
                     quantiles=quantiles,
                     now_utc=now_utc,
                     model_ready=bundle is not None,
+                    hours=resolve_store_hours_info(
+                        s["store_id"],
+                        now_utc,
+                        default_open=state.default_open_time,
+                        default_close=state.default_close_time,
+                        overrides=state.store_hours_overrides,
+                    ),
                 )
             )
 
@@ -575,6 +633,13 @@ def create_app() -> Any:
             quantiles=quantiles,
             now_utc=now_utc,
             model_ready=bundle is not None,
+            hours=resolve_store_hours_info(
+                store_id,
+                now_utc,
+                default_open=state.default_open_time,
+                default_close=state.default_close_time,
+                overrides=state.store_hours_overrides,
+            ),
         )
 
     @app.get("/stores/{store_id}/plan")
@@ -734,9 +799,12 @@ _DASHBOARD_HTML = """<!doctype html>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc; --accent: #f97316; --good: #22c55e; --warn: #eab308; --border: #334155; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
     .wrap { max-width: 860px; margin: 0 auto; }
-    h1 { font-size: 1.35rem; margin: 0 0 4px; }
+    .top-bar { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    h1 { font-size: 1.3rem; margin: 0 0 4px; }
+    .lang-btn { background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 6px 10px; border-radius: 8px; font-size: 0.78rem; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .lang-btn:hover { border-color: var(--accent); }
     .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 10px; }
     .meta-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
     .info-pill { font-size: 0.74rem; color: #cbd5e1; background: var(--card); border: 1px solid var(--border); padding: 3px 9px; border-radius: 999px; }
@@ -758,7 +826,7 @@ _DASHBOARD_HTML = """<!doctype html>
     .card:hover { border-color: var(--accent); }
     .card.pinned { border-color: rgba(249,115,22,0.55); background: linear-gradient(180deg, rgba(249,115,22,0.08), var(--card) 48%); }
     .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
-    .pin-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 2px 7px; font-size: 0.78rem; cursor: pointer; line-height: 1.3; }
+    .pin-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 2px 7px; font-size: 0.78rem; cursor: pointer; line-height: 1.3; white-space: nowrap; }
     .pin-btn:hover { border-color: var(--accent); color: var(--text); }
     .pin-btn.active { background: rgba(249,115,22,0.2); border-color: var(--accent); color: #fdba74; }
     .stats-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin: 10px 0 12px; padding: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 9px; }
@@ -767,6 +835,8 @@ _DASHBOARD_HTML = """<!doctype html>
     .stat-val { font-size: 1.05rem; font-weight: 700; color: var(--text); }
     .stat-val.good { color: var(--good); }
     .stat-sub { font-size: 0.72rem; color: var(--muted); }
+    .hrs-open { color: #4ade80; }
+    .hrs-closed { color: #f87171; }
     .name { font-weight: 600; font-size: 0.95rem; }
     .meta { color: var(--muted); font-size: 0.78rem; margin: 2px 0 8px; }
     .dist { color: #38bdf8; font-weight: 600; }
@@ -790,14 +860,17 @@ _DASHBOARD_HTML = """<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>🍣 HK Sushiro Wait Predictor & Visit Planner</h1>
+  <div class="top-bar">
+    <h1 id="appTitle">🍣 HK Sushiro Wait Predictor & Visit Planner</h1>
+    <button id="langBtn" class="lang-btn" onclick="toggleLang()">繁體中文</button>
+  </div>
   <div class="sub" id="status">Loading live store data…</div>
   <div class="meta-pills" id="metaPills"></div>
 
   <div id="activeTicketBanner">
     <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
       <strong id="activeTicketTitle">🎫 Active Ticket</strong>
-      <button class="btn secondary" style="padding:3px 9px;font-size:0.75rem;" onclick="clearActiveTicket()">Clear</button>
+      <button id="clearTicketBtn" class="btn secondary" style="padding:3px 9px;font-size:0.75rem;" onclick="clearActiveTicket()">Clear</button>
     </div>
     <div id="activeTicketBody" style="margin-top:5px;font-size:0.9rem;line-height:1.4;"></div>
   </div>
@@ -820,7 +893,7 @@ _DASHBOARD_HTML = """<!doctype html>
 
     <div id="panePlan">
       <div class="controls" style="margin-bottom:8px;">
-        <label class="pill">Eat at:</label>
+        <label id="eatAtLbl" class="pill">Eat at:</label>
         <input id="planTime" type="time" value="19:30" />
         <select id="planDay" onchange="document.getElementById('planDate').value=''; runPlan();">
           <option value="today">Today</option>
@@ -833,7 +906,7 @@ _DASHBOARD_HTML = """<!doctype html>
           <option value="sun">Sunday</option>
         </select>
         <input id="planDate" type="date" title="Optional specific date (HK holiday aware)" onchange="runPlan()" />
-        <button class="btn" onclick="runPlan()">When to get ticket?</button>
+        <button id="planBtn" class="btn" onclick="runPlan()">When to get ticket?</button>
       </div>
       <div id="planResult" class="sub" style="margin:0;color:var(--text);"></div>
       <div id="planChart" class="chart" style="display:none;"></div>
@@ -842,7 +915,7 @@ _DASHBOARD_HTML = """<!doctype html>
     <div id="paneTicket" style="display:none;">
       <div class="controls" style="margin-bottom:8px;">
         <input id="ticketInput" type="number" min="1" max="999" placeholder="Your ticket # (e.g. 120)" />
-        <button class="btn" onclick="checkTicket()">Track Ticket</button>
+        <button id="trackTicketBtn" class="btn" onclick="checkTicket()">Track Ticket</button>
       </div>
       <div id="ticketResult" class="sub" style="margin:0;color:var(--text);"></div>
     </div>
@@ -851,7 +924,7 @@ _DASHBOARD_HTML = """<!doctype html>
   <div class="controls">
     <input id="search" type="text" placeholder="Filter store name or region…" oninput="render()" />
     <button id="nearMeBtn" class="btn secondary" onclick="toggleNearMe()">📍 Near Me</button>
-    <button class="btn" onclick="loadStores()">Refresh</button>
+    <button id="refreshBtn" class="btn" onclick="loadStores()">Refresh</button>
   </div>
 
   <div class="grid" id="grid"></div>
@@ -860,12 +933,186 @@ _DASHBOARD_HTML = """<!doctype html>
 <script>
 const PIN_STORAGE_KEY = 'sushiro_pinned_stores';
 const TICKET_STORAGE_KEY = 'sushiro_active_ticket';
+const LANG_STORAGE_KEY = 'sushiro_lang';
+
+const I18N = {
+  en: {
+    title: '🍣 HK Sushiro Wait Predictor & Visit Planner',
+    toggleBtn: '繁體中文',
+    loading: 'Loading live store data…',
+    storesWord: 'stores',
+    liveHint: 'Live (tap any store to plan a visit or track your ticket #)',
+    trainingHint: 'Training initial model (check /health)…',
+    clear: 'Clear',
+    pin: '☆ Pin',
+    pinned: '📌 Pinned',
+    tabPlan: '📅 Plan a Visit',
+    tabTicket: '🎫 Check My Ticket',
+    eatAt: 'Eat at:',
+    planBtn: 'When to get ticket?',
+    ticketPlaceholder: 'Your ticket # (e.g. 120)',
+    trackBtn: 'Track Ticket',
+    ticketPrompt: 'Enter your walk-in ticket number to track it live.',
+    searchPlaceholder: 'Filter store name or region…',
+    nearMe: '📍 Near Me',
+    nearest: '📍 Nearest',
+    locating: '📍 Locating…',
+    refresh: 'Refresh',
+    days: { today: 'Today', mon: 'Monday', tue: 'Tuesday', wed: 'Wednesday', thu: 'Thursday', fri: 'Friday', sat: 'Saturday', sun: 'Sunday' },
+    statPred: 'Predicted Wait',
+    statApp: 'App Estimate',
+    statCalling: 'Now Calling',
+    statWaiting: 'Waiting Groups',
+    statHours: 'Store Hours',
+    openNow: 'Open',
+    closedNow: 'Closed',
+    walkinQueue: 'Walk-in queue',
+    noWait: 'No wait',
+    noWaitNow: 'No wait right now',
+    noQueue: 'No queue',
+    appSays: 'App says',
+    called: 'Called',
+    waiting: 'waiting',
+    min: 'min',
+    alreadyCalled: 'Already called!',
+    nowCalling: 'Now calling',
+    groupsAhead: 'groups ahead',
+    est: 'Est.',
+    around: 'around',
+    window: 'Window',
+    takeNowWarn: '⚡ That ticket time has already passed today — grab a ticket NOW!',
+    surgeHigh: m => `🔥 Today is running ~${m}× busier than usual — forecast scaled up`,
+    surgeLow: m => `😌 Today is running ~${m}× quieter than usual — forecast adjusted`,
+    planSentence: (t, w, c) => `Take a ticket around <strong style="color:var(--accent);font-size:1.2rem;">${t} HKT</strong> (expected wait <strong>~${w} min</strong>) to be called around <strong>${c} HKT</strong>.`,
+    planDetail: (c20, c80, w20, w80) => `Likely call window (P20–P80): ${c20}–${c80} HKT · Wait range: ${w20}–${w80}m`,
+    conf: { high: 'High confidence', medium: 'Medium confidence', low: 'Low confidence' },
+    ticketSentence: (t, ahead, w, eta, w20, w80, e20, e80) =>
+      `Ticket <strong>#${t}</strong> (${ahead} groups ahead): Expected <strong>${w} min</strong> (around <strong>${eta} HKT</strong>) · Likely window: ${w20}–${w80} min (${e20}–${e80}).`,
+    ticketCalledSentence: (t, cur) => `Ticket <strong>#${t}</strong> has already been called (now calling #${cur}).`,
+    rain: 'rain',
+    modelLbl: (v, mae, appMae) => `📊 Model v${v}: ${mae}m MAE${appMae != null ? ' vs App ' + appMae + 'm' : ''}`,
+  },
+  zh: {
+    title: '🍣 香港壽司郎輪候預測及到訪規劃',
+    toggleBtn: 'EN',
+    loading: '正在載入即時分店數據…',
+    storesWord: '間分店',
+    liveHint: '即時數據（點擊分店規劃到訪或追蹤飛仔）',
+    trainingHint: '正在訓練模型（請查看 /health）…',
+    clear: '清除',
+    pin: '☆ 置頂',
+    pinned: '📌 已置頂',
+    tabPlan: '📅 規劃到訪',
+    tabTicket: '🎫 查詢飛仔進度',
+    eatAt: '預計入座：',
+    planBtn: '幾時攞飛？',
+    ticketPlaceholder: '輸入你嘅飛仔號碼（例：120）',
+    trackBtn: '追蹤飛仔',
+    ticketPrompt: '輸入堂食飛仔號碼以即時追蹤叫號進度。',
+    searchPlaceholder: '搜尋分店名稱或地區…',
+    nearMe: '📍 附近分店',
+    nearest: '📍 最近距離',
+    locating: '📍 定位中…',
+    refresh: '重新整理',
+    days: { today: '今日', mon: '星期一', tue: '星期二', wed: '星期三', thu: '星期四', fri: '星期五', sat: '星期六', sun: '星期日' },
+    statPred: '預測輪候',
+    statApp: '官方App估計',
+    statCalling: '現正叫號',
+    statWaiting: '輪候組數',
+    statHours: '營業時間',
+    openNow: '營業中',
+    closedNow: '已關門',
+    walkinQueue: '現場等位',
+    noWait: '毋須等候',
+    noWaitNow: '暫時毋須等候',
+    noQueue: '暫無輪候',
+    appSays: '官方App',
+    called: '叫到',
+    waiting: '組等緊',
+    min: '分鐘',
+    alreadyCalled: '已經叫咗號！',
+    nowCalling: '現正叫號',
+    groupsAhead: '組喺前面',
+    est: '預計',
+    around: '約',
+    window: '預算時段',
+    takeNowWarn: '⚡ 建議攞飛時間已過 — 請即刻攞飛！',
+    surgeHigh: m => `🔥 今日比平時繁忙約 ${m} 倍 — 預測已上調`,
+    surgeLow: m => `😌 今日比平時清靜約 ${m} 倍 — 預測已調整`,
+    planSentence: (t, w, c) => `建議約 <strong style="color:var(--accent);font-size:1.2rem;">${t} HKT</strong> 攞飛（預計輪候 <strong>約 ${w} 分鐘</strong>），約於 <strong>${c} HKT</strong> 叫號。`,
+    planDetail: (c20, c80, w20, w80) => `預計叫號時段（P20–P80）：${c20}–${c80} HKT · 輪候範圍：${w20}–${w80} 分鐘`,
+    conf: { high: '高信心', medium: '中信心', low: '低信心' },
+    ticketSentence: (t, ahead, w, eta, w20, w80, e20, e80) =>
+      `飛仔 <strong>#${t}</strong>（前面仲有 ${ahead} 組）：預計仲要等 <strong>${w} 分鐘</strong>（約 <strong>${eta} HKT</strong>）· 預算範圍：${w20}–${w80} 分鐘（${e20}–${e80}）。`,
+    ticketCalledSentence: (t, cur) => `飛仔 <strong>#${t}</strong> 已經叫咗號（現正叫到 #${cur}）。`,
+    rain: '降雨',
+    modelLbl: (v, mae, appMae) => `📊 模型 v${v}：平均誤差 ${mae} 分鐘${appMae != null ? '（官方App ' + appMae + ' 分鐘）' : ''}`,
+  }
+};
+
+let lang = loadLang();
 let allStores = [];
+let lastStoresData = null;
 let selectedStore = null;
 let currentHkDate = '';
 let pinnedIds = loadPinned();
 let userLoc = null;
 let sortNearMe = false;
+
+function loadLang() {
+  try {
+    const saved = localStorage.getItem(LANG_STORAGE_KEY);
+    if (saved === 'en' || saved === 'zh') return saved;
+  } catch (_) {}
+  return (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+}
+
+function t() { return I18N[lang] || I18N.en; }
+
+function toggleLang() {
+  lang = lang === 'en' ? 'zh' : 'en';
+  try { localStorage.setItem(LANG_STORAGE_KEY, lang); } catch (_) {}
+  applyStaticI18n();
+  if (lastStoresData) {
+    renderHeaderStatus(lastStoresData);
+    renderMetaPills(lastStoresData);
+  }
+  render();
+  if (selectedStore) {
+    renderSelectedStats();
+    runPlan();
+  }
+  refreshActiveTicketBanner();
+}
+
+function applyStaticI18n() {
+  const s = t();
+  document.documentElement.lang = lang === 'zh' ? 'zh-Hant-HK' : 'en';
+  document.getElementById('appTitle').textContent = s.title;
+  document.getElementById('langBtn').textContent = s.toggleBtn;
+  document.getElementById('clearTicketBtn').textContent = s.clear;
+  document.getElementById('tabPlan').textContent = s.tabPlan;
+  document.getElementById('tabTicket').textContent = s.tabTicket;
+  document.getElementById('eatAtLbl').textContent = s.eatAt;
+  document.getElementById('planBtn').textContent = s.planBtn;
+  document.getElementById('ticketInput').placeholder = s.ticketPlaceholder;
+  document.getElementById('trackTicketBtn').textContent = s.trackBtn;
+  document.getElementById('search').placeholder = s.searchPlaceholder;
+  document.getElementById('refreshBtn').textContent = s.refresh;
+  document.getElementById('nearMeBtn').textContent = sortNearMe ? s.nearest : s.nearMe;
+  const sel = document.getElementById('planDay');
+  for (const opt of sel.options) {
+    if (s.days[opt.value]) opt.textContent = s.days[opt.value];
+  }
+}
+
+function storePrimaryName(s) {
+  return lang === 'zh' ? (s.name_zh || s.name_en || s.store_id) : (s.name_en || s.name_zh || s.store_id);
+}
+
+function storeSecondaryName(s) {
+  return lang === 'zh' ? (s.name_en || '') : (s.name_zh || '');
+}
 
 function loadPinned() {
   try {
@@ -927,10 +1174,11 @@ function haversineKm(lat1, lon1, lat2, lon2) {
 
 function toggleNearMe() {
   const btn = document.getElementById('nearMeBtn');
+  const s = t();
   if (sortNearMe) {
     sortNearMe = false;
     btn.classList.remove('active');
-    btn.textContent = '📍 Near Me';
+    btn.textContent = s.nearMe;
     render();
     return;
   }
@@ -938,43 +1186,51 @@ function toggleNearMe() {
     alert('Geolocation is not supported in this browser.');
     return;
   }
-  btn.textContent = '📍 Locating…';
+  btn.textContent = s.locating;
   navigator.geolocation.getCurrentPosition(
     pos => {
       userLoc = { lat: pos.coords.latitude, lon: pos.coords.longitude };
       sortNearMe = true;
       btn.classList.add('active');
-      btn.textContent = '📍 Nearest';
+      btn.textContent = t().nearest;
       render();
     },
     err => {
-      btn.textContent = '📍 Near Me';
+      btn.textContent = t().nearMe;
       alert('Could not get location (HTTPS required on iOS): ' + err.message);
     },
     { enableHighAccuracy: false, timeout: 8000 }
   );
 }
 
+function renderHeaderStatus(data) {
+  const s = t();
+  document.getElementById('status').textContent =
+    `${data.generated_at_hkt} · ${allStores.length} ${s.storesWord} · ` +
+    (data.model_ready ? s.liveHint : s.trainingHint);
+}
+
 function renderMetaPills(data) {
+  const s = t();
   const pills = [];
   if (data.weather) {
     const w = data.weather;
     const icon = w.severe_warning ? '⛈️' : (w.is_raining ? '🌧️' : '🌤️');
     const cls = w.severe_warning ? 'warn' : (w.is_raining ? 'rain' : '');
     let txt = `${icon} HK ${w.temp_c != null ? w.temp_c + '°C' : ''}`;
-    if (w.max_rainfall_mm >= 1) txt += ` · ${w.max_rainfall_mm}mm rain`;
+    if (w.max_rainfall_mm >= 1) txt += ` · ${w.max_rainfall_mm}mm ${s.rain}`;
     if (w.warnings && w.warnings.length) txt += ` · ${w.warnings[0]}`;
     pills.push(`<span class="info-pill ${cls}">${txt}</span>`);
   }
   if (data.cal_metrics && data.cal_metrics.cal_p50_mae != null) {
     const m = data.cal_metrics;
-    const vs = m.cal_app_mae != null ? ` vs App ${m.cal_app_mae}m` : '';
-    pills.push(`<span class="info-pill">📊 Model v${data.model_version || 4}: ${m.cal_p50_mae}m MAE${vs}</span>`);
+    pills.push(`<span class="info-pill">${s.modelLbl(data.model_version || 4, m.cal_p50_mae, m.cal_app_mae)}</span>`);
   }
   document.getElementById('metaPills').innerHTML = pills.join('');
 }
 
 async function refreshActiveTicketBanner() {
+  const s = t();
   const saved = loadActiveTicket();
   const banner = document.getElementById('activeTicketBanner');
   if (!saved || (currentHkDate && saved.hk_date && saved.hk_date !== currentHkDate)) {
@@ -987,18 +1243,18 @@ async function refreshActiveTicketBanner() {
     const d = await res.json();
     banner.style.display = 'block';
     document.getElementById('activeTicketTitle').textContent =
-      `🎫 Ticket #${saved.ticket} · ${d.name_zh || d.name_en || saved.store_id}`;
+      `🎫 #${saved.ticket} · ${storePrimaryName(d)}`;
     const body = document.getElementById('activeTicketBody');
     if (d.state === 'already_called') {
-      body.innerHTML = `<strong style="color:var(--warn);">Already called!</strong> (Now calling #${d.called_number})`;
+      body.innerHTML = `<strong style="color:var(--warn);">${s.alreadyCalled}</strong> (${s.nowCalling} #${d.called_number})`;
     } else if (d.prediction) {
       const p = d.prediction;
       body.innerHTML =
-        `Now calling <strong>#${d.called_number}</strong> (${d.tickets_ahead} groups ahead) · ` +
-        `Est. <strong style="color:var(--good);">${Math.round(p.p50_min)} min</strong> (around <strong>${p.eta_p50_hkt} HKT</strong>) · ` +
-        `Window ${p.eta_p20_hkt}–${p.eta_p80_hkt}`;
+        `${s.nowCalling} <strong>#${d.called_number}</strong> (${d.tickets_ahead} ${s.groupsAhead}) · ` +
+        `${s.est} <strong style="color:var(--good);">${Math.round(p.p50_min)} ${s.min}</strong> (${s.around} <strong>${p.eta_p50_hkt} HKT</strong>) · ` +
+        `${s.window} ${p.eta_p20_hkt}–${p.eta_p80_hkt}`;
     } else {
-      body.textContent = `Status: ${d.state}`;
+      body.textContent = `${d.state}`;
     }
   } catch (_) {}
 }
@@ -1013,14 +1269,13 @@ async function loadStores() {
       return;
     }
     const data = await res.json();
+    lastStoresData = data;
     allStores = data.stores || [];
     currentHkDate = data.hk_date || '';
-    statusEl.textContent =
-      `${data.generated_at_hkt} · ${allStores.length} stores · ` +
-      (data.model_ready ? 'Live (tap any store to plan a visit or track your ticket #)' : 'Training initial model (check /health)…');
+    renderHeaderStatus(data);
     renderMetaPills(data);
     if (selectedStore) {
-      const fresh = allStores.find(s => s.store_id === selectedStore.store_id);
+      const fresh = allStores.find(x => x.store_id === selectedStore.store_id);
       if (fresh) {
         selectedStore = fresh;
         renderSelectedStats();
@@ -1035,48 +1290,61 @@ async function loadStores() {
 
 function renderSelectedStats() {
   if (!selectedStore) return;
+  const tr = t();
   const s = selectedStore;
+  const sec = storeSecondaryName(s);
   document.getElementById('selStoreName').textContent =
-    `${s.name_zh || ''} (${s.name_en || s.store_id}) · ${s.region || ''}`;
+    `${storePrimaryName(s)}${sec ? ' (' + sec + ')' : ''} · ${s.region || ''}`;
   const isPinned = pinnedIds.has(String(s.store_id));
   const pinBtn = document.getElementById('selPinBtn');
-  pinBtn.textContent = isPinned ? '📌 Pinned' : '☆ Pin';
+  pinBtn.textContent = isPinned ? tr.pinned : tr.pin;
   pinBtn.classList.toggle('active', isPinned);
 
   const p = s.prediction;
-  const predMain = p ? `${Math.round(p.p50_min)} min` : '—';
+  const predMain = p ? `${Math.round(p.p50_min)} ${tr.min}` : '—';
   const predSub = p && p.p50_min > 0
     ? `P20–P80: ${Math.round(p.p20_min)}–${Math.round(p.p80_min)}m · ETA ${p.eta_p50_hkt}`
-    : (s.state === 'no_wait' ? 'No wait right now' : s.state);
-  const appVal = s.app_wait_min != null ? `${s.app_wait_min} min` : '—';
+    : (s.state === 'no_wait' ? tr.noWaitNow : s.state);
+  const appVal = s.app_wait_min != null ? `${s.app_wait_min} ${tr.min}` : '—';
   const calledVal = s.called_number != null ? `#${s.called_number}` : '—';
   const wgVal = s.waiting_group != null ? `${s.waiting_group}` : '—';
   const updatedSub = s.polled_at_hkt ? s.polled_at_hkt.slice(11, 16) + ' HKT' : '';
+  const hrs = s.hours;
+  const hrsVal = hrs ? hrs.label : '10:30–22:00';
+  const hrsSub = hrs
+    ? (hrs.is_open_now ? `<span class="hrs-open">● ${tr.openNow}</span>` : `<span class="hrs-closed">● ${tr.closedNow}</span>`)
+    : '';
 
   document.getElementById('selStoreStats').innerHTML = `
     <div class="stat-item">
-      <span class="stat-lbl">Predicted Wait</span>
+      <span class="stat-lbl">${tr.statPred}</span>
       <span class="stat-val good">${predMain}</span>
       <span class="stat-sub">${predSub}</span>
     </div>
     <div class="stat-item">
-      <span class="stat-lbl">App Estimate</span>
+      <span class="stat-lbl">${tr.statApp}</span>
       <span class="stat-val">${appVal}</span>
       <span class="stat-sub">${updatedSub}</span>
     </div>
     <div class="stat-item">
-      <span class="stat-lbl">Now Calling</span>
+      <span class="stat-lbl">${tr.statCalling}</span>
       <span class="stat-val">${calledVal}</span>
-      <span class="stat-sub">Walk-in queue</span>
+      <span class="stat-sub">${tr.walkinQueue}</span>
     </div>
     <div class="stat-item">
-      <span class="stat-lbl">Waiting Groups</span>
+      <span class="stat-lbl">${tr.statWaiting}</span>
       <span class="stat-val">${wgVal}</span>
       <span class="stat-sub">${s.store_status || ''}</span>
+    </div>
+    <div class="stat-item">
+      <span class="stat-lbl">${tr.statHours}</span>
+      <span class="stat-val" style="font-size:0.92rem;">${hrsVal}</span>
+      <span class="stat-sub">${hrsSub}</span>
     </div>`;
 }
 
 function render() {
+  const tr = t();
   const q = (document.getElementById('search').value || '').toLowerCase();
   const grid = document.getElementById('grid');
   const withDist = allStores.map(s => {
@@ -1109,18 +1377,23 @@ function render() {
   grid.innerHTML = filtered.map(s => {
     const p = s.prediction;
     const isPinned = pinnedIds.has(String(s.store_id));
-    const main = p ? `${Math.round(p.p50_min)} min` : '—';
-    const band = p && p.p50_min > 0 ? `${Math.round(p.p20_min)}–${Math.round(p.p80_min)}m · ETA ${p.eta_p50_hkt}` : (s.state === 'no_wait' ? 'No wait' : s.state);
-    const app = s.app_wait_min != null ? `App says: ${s.app_wait_min}m` : 'App: —';
-    const called = s.called_number != null ? `Called #${s.called_number}` : 'No queue';
-    const wg = s.waiting_group != null ? `${s.waiting_group} waiting` : '';
+    const main = p ? `${Math.round(p.p50_min)} ${tr.min}` : '—';
+    const band = p && p.p50_min > 0 ? `${Math.round(p.p20_min)}–${Math.round(p.p80_min)}m · ETA ${p.eta_p50_hkt}` : (s.state === 'no_wait' ? tr.noWait : s.state);
+    const app = s.app_wait_min != null ? `${tr.appSays}: ${s.app_wait_min}m` : `${tr.appSays}: —`;
+    const called = s.called_number != null ? `${tr.called} #${s.called_number}` : tr.noQueue;
+    const wg = s.waiting_group != null ? `${s.waiting_group} ${tr.waiting}` : '';
     const distTxt = s._distKm != null ? ` · <span class="dist">${s._distKm.toFixed(1)} km</span>` : '';
+    const hrs = s.hours;
+    const hrsTxt = hrs
+      ? ` · <span class="${hrs.is_open_now ? 'hrs-open' : 'hrs-closed'}">${hrs.is_open_now ? tr.openNow : tr.closedNow}</span> ${hrs.label}`
+      : '';
+    const sec = storeSecondaryName(s);
     return `<div class="card ${isPinned ? 'pinned' : ''}" onclick="selectStore('${s.store_id}')">
       <div class="card-head">
-        <div class="name">${s.name_zh || s.name_en || s.store_id}</div>
-        <button class="pin-btn ${isPinned ? 'active' : ''}" title="${isPinned ? 'Unpin store' : 'Pin store to top'}" onclick="togglePin('${s.store_id}', event)">${isPinned ? '📌' : '☆'}</button>
+        <div class="name">${storePrimaryName(s)}</div>
+        <button class="pin-btn ${isPinned ? 'active' : ''}" title="${isPinned ? tr.pinned : tr.pin}" onclick="togglePin('${s.store_id}', event)">${isPinned ? '📌' : '☆'}</button>
       </div>
-      <div class="meta">${s.name_en || ''} · ${s.region || ''}${distTxt}</div>
+      <div class="meta">${sec}${sec && s.region ? ' · ' : ''}${s.region || ''}${distTxt}${hrsTxt}</div>
       <div class="row"><span class="big">${main}</span><span class="pill">${band}</span></div>
       <div class="app-diff">${app} · ${called}${wg ? ' · ' + wg : ''}</div>
     </div>`;
@@ -1143,7 +1416,7 @@ function selectStore(id) {
   if (saved && saved.store_id === id) {
     document.getElementById('ticketInput').value = saved.ticket;
   }
-  document.getElementById('ticketResult').textContent = 'Enter your walk-in ticket number to track it live.';
+  document.getElementById('ticketResult').textContent = t().ticketPrompt;
   runPlan();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -1155,6 +1428,7 @@ function closePanel() {
 
 async function runPlan() {
   if (!selectedStore) return;
+  const tr = t();
   const target = document.getElementById('planTime').value || '19:30';
   const day = document.getElementById('planDay').value || 'today';
   const dateVal = document.getElementById('planDate').value || '';
@@ -1166,32 +1440,29 @@ async function runPlan() {
   const el = document.getElementById('planResult');
   const chart = document.getElementById('planChart');
   if (!d.plan) {
-    el.textContent = `Status: ${d.state} (retraining with visit profiles…)`;
+    el.textContent = `${d.state}`;
     chart.style.display = 'none';
     return;
   }
   const p = d.plan;
-  const warn = d.take_now_warning
-    ? `<div class="warn">⚡ That ticket time has already passed today — grab a ticket NOW!</div>`
-    : '';
+  const warn = d.take_now_warning ? `<div class="warn">${tr.takeNowWarn}</div>` : '';
   const holidayBanner = p.holiday_note
     ? `<div class="warn" style="color:#38bdf8;">🎉 ${p.holiday_note}</div>`
     : '';
   let surgeBanner = '';
   if (d.is_today && p.surge_multiplier && p.surge_multiplier >= 1.15) {
-    surgeBanner = `<div class="warn" style="color:#fb923c;">🔥 Today is running ~${p.surge_multiplier}× busier than usual — forecast scaled up</div>`;
+    surgeBanner = `<div class="warn" style="color:#fb923c;">${tr.surgeHigh(p.surge_multiplier)}</div>`;
   } else if (d.is_today && p.surge_multiplier && p.surge_multiplier <= 0.85) {
-    surgeBanner = `<div class="warn" style="color:#4ade80;">😌 Today is running ~${p.surge_multiplier}× quieter than usual — forecast adjusted</div>`;
+    surgeBanner = `<div class="warn" style="color:#4ade80;">${tr.surgeLow(p.surge_multiplier)}</div>`;
   }
   const confLvl = (p.confidence || 'low').toLowerCase();
+  const confLabel = tr.conf[confLvl] || confLvl;
   const confPct = p.confidence_score_pct != null ? ` (${p.confidence_score_pct}%)` : '';
-  const confReason = p.confidence_reason || `${p.sample_days} ${p.day_type_used} day(s)`;
+  const confReason = p.confidence_reason || `${p.sample_days} ${p.day_type_used}`;
   el.innerHTML = warn + holidayBanner + surgeBanner +
-    `<div class="plan-hl">Take a ticket around <strong style="color:var(--accent);font-size:1.2rem;">${p.recommended_ticket_time_hkt} HKT</strong> ` +
-    `(expected wait <strong>~${Math.round(p.expected_wait.p50_min)} min</strong>) to be called around <strong>${p.expected_call_time_hkt.p50} HKT</strong>.</div>` +
-    `<div class="conf-row"><span class="badge ${confLvl}">${confLvl} confidence${confPct}</span><span class="pill">${confReason}</span></div>` +
-    `<div class="pill">Likely call window (P20–P80): ${p.expected_call_time_hkt.p20}–${p.expected_call_time_hkt.p80} HKT · ` +
-    `Wait range: ${Math.round(p.expected_wait.p20_min)}–${Math.round(p.expected_wait.p80_min)}m</div>`;
+    `<div class="plan-hl">${tr.planSentence(p.recommended_ticket_time_hkt, Math.round(p.expected_wait.p50_min), p.expected_call_time_hkt.p50)}</div>` +
+    `<div class="conf-row"><span class="badge ${confLvl}">${confLabel}${confPct}</span><span class="pill">${confReason}</span></div>` +
+    `<div class="pill">${tr.planDetail(p.expected_call_time_hkt.p20, p.expected_call_time_hkt.p80, Math.round(p.expected_wait.p20_min), Math.round(p.expected_wait.p80_min))}</div>`;
 
   const maxW = Math.max(15, ...p.daily_curve.map(c => c.p50_min));
   const recHour = p.recommended_ticket_time_hkt.slice(0, 2);
@@ -1200,7 +1471,7 @@ async function runPlan() {
     const h = Math.max(3, Math.round((c.p50_min / maxW) * 58));
     const isRec = c.time_hkt.slice(0, 2) === recHour && Math.abs(parseInt(c.time_hkt.slice(3)) - parseInt(p.recommended_ticket_time_hkt.slice(3))) <= 15;
     const lbl = idx % 2 === 0 ? c.time_hkt.slice(0, 2) : '';
-    return `<div class="bar-col" title="${c.time_hkt} HKT: ~${Math.round(c.p50_min)}m wait (P20 ${Math.round(c.p20_min)}m – P80 ${Math.round(c.p80_min)}m)">
+    return `<div class="bar-col" title="${c.time_hkt} HKT: ~${Math.round(c.p50_min)}m (P20 ${Math.round(c.p20_min)}m – P80 ${Math.round(c.p80_min)}m)">
       <div class="bar ${isRec ? 'rec' : ''}" style="height:${h}px"></div>
       <div class="bar-lbl">${lbl}</div>
     </div>`;
@@ -1209,25 +1480,28 @@ async function runPlan() {
 
 async function checkTicket() {
   if (!selectedStore) return;
-  const t = parseInt(document.getElementById('ticketInput').value, 10);
-  if (!t || t < 1) return;
-  saveActiveTicket({ store_id: selectedStore.store_id, ticket: t, hk_date: currentHkDate });
-  const res = await fetch(`/stores/${selectedStore.store_id}/predict?ticket=${t}`);
+  const tr = t();
+  const tk = parseInt(document.getElementById('ticketInput').value, 10);
+  if (!tk || tk < 1) return;
+  saveActiveTicket({ store_id: selectedStore.store_id, ticket: tk, hk_date: currentHkDate });
+  const res = await fetch(`/stores/${selectedStore.store_id}/predict?ticket=${tk}`);
   const d = await res.json();
   const el = document.getElementById('ticketResult');
   if (d.state === 'already_called') {
-    el.innerHTML = `Ticket <strong>#${t}</strong> has already been called (now calling #${d.called_number}).`;
+    el.innerHTML = tr.ticketCalledSentence(tk, d.called_number);
   } else if (d.prediction) {
     const p = d.prediction;
-    el.innerHTML = `Ticket <strong>#${t}</strong> (${d.tickets_ahead} groups ahead): ` +
-      `Expected <strong>${Math.round(p.p50_min)} min</strong> (around <strong>${p.eta_p50_hkt} HKT</strong>) · ` +
-      `Likely window: ${Math.round(p.p20_min)}–${Math.round(p.p80_min)} min (${p.eta_p20_hkt}–${p.eta_p80_hkt}).`;
+    el.innerHTML = tr.ticketSentence(
+      tk, d.tickets_ahead, Math.round(p.p50_min), p.eta_p50_hkt,
+      Math.round(p.p20_min), Math.round(p.p80_min), p.eta_p20_hkt, p.eta_p80_hkt
+    );
   } else {
-    el.textContent = `Status: ${d.state}`;
+    el.textContent = `${d.state}`;
   }
   refreshActiveTicketBanner();
 }
 
+applyStaticI18n();
 loadStores();
 setInterval(loadStores, 60000);
 </script>
