@@ -79,8 +79,17 @@ def split_fit_cal_val(
     list[str],
     list[str],
 ]:
-    """Chronological 3-way split: fit_days -> cal_days -> val_days."""
-    train_rows, val_rows, _, val_dates = split_chronological(rows, val_days=val_days)
+    """Chronological 3-way split: fit_days -> cal_days -> val_days.
+
+    When `val_days == 0` (production retrain), all data is used for fit + cal.
+    """
+    if val_days > 0:
+        train_rows, val_rows, _, val_dates = split_chronological(rows, val_days=val_days)
+    else:
+        train_rows = list(rows)
+        val_rows = []
+        val_dates = []
+
     if cal_days <= 0:
         fit_dates = sorted({r.hk_date for r in train_rows})
         return train_rows, [], val_rows, fit_dates, [], val_dates
@@ -88,6 +97,122 @@ def split_fit_cal_val(
         train_rows, val_days=cal_days
     )
     return fit_rows, cal_rows, val_rows, fit_dates, cal_dates, val_dates
+
+
+def train_production_bundle(
+    db_url: str,
+    *,
+    output_path: Path | None = None,
+    days: int | None = 60,
+    cal_days: int = 2,
+    max_iter: int = 250,
+    target_mode: str = "rate",
+) -> dict[str, Any]:
+    """Train a production Model v2 bundle on Postgres snapshots and optionally save it.
+
+    Uses all available days (up to `days`) for `fit + cal` (val_days=0) so live
+    serving benefits from the most recent queue behavior.
+    """
+    import joblib
+    import numpy as np
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
+    points, _ = _fetch_snapshots_and_stores(db_url, days)
+    if not points:
+        raise RuntimeError("No snapshots found in queue_snapshots")
+
+    by_store_day: dict[tuple[str, str], list[SnapshotPoint]] = defaultdict(list)
+    for pt in points:
+        by_store_day[(pt.store_id, to_hk(pt.polled_at).strftime("%Y-%m-%d"))].append(pt)
+
+    all_rows: list[FeatureRow] = []
+    for pts in by_store_day.values():
+        all_rows.extend(build_feature_rows_for_store_day(pts))
+
+    distinct_days = sorted({r.hk_date for r in all_rows})
+    eff_cal_days = min(cal_days, max(0, len(distinct_days) - 2))
+    fit_rows, cal_rows, _, fit_dates, cal_dates, _ = split_fit_cal_val(
+        all_rows, cal_days=eff_cal_days, val_days=0
+    )
+
+    store_ids = sorted({r.store_id for r in fit_rows})
+    store_to_idx = {sid: idx for idx, sid in enumerate(store_ids)}
+
+    X_fit, y_fit, wg_fit = _to_matrix(fit_rows, store_to_idx)
+    X_cal, y_cal, wg_cal = _to_matrix(cal_rows, store_to_idx)
+
+    if target_mode == "rate":
+        y_fit_target = y_fit / np.maximum(wg_fit, 1.0)
+        fit_weights = wg_fit
+    else:
+        y_fit_target = y_fit
+        fit_weights = None
+
+    cat_idx = [len(NUMERIC_FEATURES)]
+    models: dict[str, Any] = {}
+    raw_cal: dict[str, Any] = {}
+
+    for name, q in (("p20", 0.20), ("p50", 0.50), ("p80", 0.80)):
+        reg = HistGradientBoostingRegressor(
+            loss="quantile",
+            quantile=q,
+            max_iter=max_iter,
+            learning_rate=0.05,
+            max_leaf_nodes=31,
+            min_samples_leaf=50,
+            l2_regularization=2.0,
+            categorical_features=cat_idx,
+            early_stopping=False,
+            random_state=42,
+        )
+        reg.fit(X_fit, y_fit_target, sample_weight=fit_weights)
+        models[name] = reg
+
+        pred_cal = np.clip(reg.predict(X_cal), 0.0, None) if len(X_cal) else np.array([])
+        if target_mode == "rate" and len(X_cal):
+            pred_cal = pred_cal * wg_cal
+        raw_cal[name] = pred_cal
+
+    conformal = compute_conformal_scales(
+        y_cal, raw_cal["p20"], raw_cal["p50"], raw_cal["p80"]
+    )
+
+    cal_metrics = None
+    if len(X_cal):
+        _, cal_p50, cal_p80 = apply_conformal_calibration(
+            raw_cal["p20"], raw_cal["p50"], raw_cal["p80"], conformal
+        )
+        m_cal = compute_error_metrics(
+            [(float(cal_p50[i]), float(y_cal[i])) for i in range(len(y_cal))]
+        )
+        cal_metrics = {
+            "cal_p50_mae": round(m_cal.mae, 2) if m_cal else None,
+            "cal_p80_cov_pct": round(float(np.mean(y_cal <= cal_p80)) * 100.0, 1),
+        }
+
+    bundle: dict[str, Any] = {
+        "version": 2,
+        "target_mode": target_mode,
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+        "fit_dates": fit_dates,
+        "cal_dates": cal_dates,
+        "val_dates": [],
+        "train_rows": len(fit_rows),
+        "cal_rows": len(cal_rows),
+        "feature_names": list(ALL_FEATURES),
+        "store_to_idx": store_to_idx,
+        "models": models,
+        "conformal": conformal,
+        "cal_metrics": cal_metrics,
+    }
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+        joblib.dump(bundle, tmp_path)
+        tmp_path.replace(output_path)
+
+    return bundle
 
 
 def compute_conformal_scales(

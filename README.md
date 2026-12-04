@@ -1,9 +1,11 @@
-# HK Sushiro Queue Collector (v1)
+# HK Sushiro Queue Collector & Wait-Time Predictor
 
-Local Docker + Postgres poller that snapshots every Hong Kong Sushiro store’s queue state from the unofficial **SUSHI-PASS** APIs. Prediction / “when to leave” is **out of scope** for v1.
+Local Docker + Postgres poller that snapshots every Hong Kong Sushiro store’s queue state from the unofficial **SUSHI-PASS** APIs, paired with a live **quantile ML wait-time & ticket ETA predictor** (`FastAPI` + mobile web UI).
 
 - **GitHub:** https://github.com/ay5lee/sushiro-queue-collector
-- **Image:** `ghcr.io/ay5lee/sushiro-queue-collector`
+- **Poller image:** `ghcr.io/ay5lee/sushiro-queue-collector`
+- **Predictor image:** `ghcr.io/ay5lee/sushiro-queue-collector-predictor`
+- **Design doc & benchmark results:** [`docs/wait-time-prediction-design.md`](docs/wait-time-prediction-design.md)
 
 ## Terms / caveats
 
@@ -108,6 +110,24 @@ See [`.env.example`](.env.example). Important knobs:
 | `MAX_REQUESTS_PER_MINUTE` | `90` | Hard ceiling |
 | `DEFAULT_OPEN_TIME` / `DEFAULT_CLOSE_TIME` | `10:30` / `22:00` | HK poll window |
 | `FORCE_POLL` | `0` | Ignore hours gate (smoke only) |
+
+## Wait-Time Predictor (v2)
+
+The `predictor` service trains a quantile `HistGradientBoostingRegressor` (`minutes_per_group` target + conformal calibration) on your Postgres `queue_snapshots` and serves live **P20 / P50 / P80** wait estimates and personal ticket ETAs.
+
+- **Web dashboard:** `http://<host>:8000/` (filter stores, tap any store to enter your walk-in ticket number)
+- **JSON API:**
+  - `GET /stores` — all active stores with live predicted wait vs. app estimate
+  - `GET /stores/{store_id}/predict` — walk-in wait if joining now
+  - `GET /stores/{store_id}/predict?ticket=120` — personal ticket-holder ETA in HKT
+  - `GET /health` — model status, training dates, and calibration metrics
+  - `POST /retrain` — trigger a manual background retrain
+- **Auto-retrain:** Trains automatically on cold start if `models/wait_model.joblib` is missing, and retrains nightly at `03:00` HKT (`RETRAIN_HOUR_HK`).
+- **Offline EDA & benchmark scripts:**
+  - `python scripts/eda_wait_audit.py` — data quality audit + Baseline 0/1 benchmark
+  - `python -m predictor.train --val-days 3 --cal-days 2` — chronological validation benchmark
+
+Full architecture, feature list, and held-out validation results: [`docs/wait-time-prediction-design.md`](docs/wait-time-prediction-design.md).
 
 ## License / ownership
 

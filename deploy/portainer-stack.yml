@@ -50,5 +50,24 @@ services:
       STORE_SYNC_INTERVAL_SECONDS: ${STORE_SYNC_INTERVAL_SECONDS:-21600}
     restart: unless-stopped
 
+  predictor:
+    image: ghcr.io/ay5lee/sushiro-queue-collector-predictor:latest
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${PREDICTOR_PORT:-8000}:8000"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://sushiro:sushiro@db:5432/sushiro_queue}
+      MODEL_PATH: /app/models/wait_model.joblib
+      RETRAIN_HOUR_HK: ${RETRAIN_HOUR_HK:-3}
+      TRAIN_LOOKBACK_DAYS: ${TRAIN_LOOKBACK_DAYS:-60}
+      RETRAIN_ENABLED: ${RETRAIN_ENABLED:-1}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - sushiro_models:/app/models
+    restart: unless-stopped
+
 volumes:
   sushiro_pgdata:
+  sushiro_models:
