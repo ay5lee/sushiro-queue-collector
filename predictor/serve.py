@@ -583,17 +583,26 @@ def create_app() -> Any:
 
         surge_mult = 1.0
         surge_obs = 0
+        now_min: int | None = None
+        live_quantiles: tuple[float, float, float] | None = None
         if is_today:
+            now_min = now_hk.hour * 60 + now_hk.minute
             today_pts = _fetch_recent_store_points(
                 state.pool, store_id=store_id, lookback_minutes=720
             ).get(store_id, [])
             live_p50: float | None = None
-            if today_pts and (today_pts[-1].waiting_group or 0) > 0:
-                feat_rows = build_feature_rows_for_store_day(
-                    today_pts, include_unlabeled=True
-                )
-                if feat_rows and bundle is not None:
-                    _, live_p50, _ = _score_feature_row(bundle, feat_rows[-1])
+            if today_pts:
+                latest_pt = today_pts[-1]
+                if (latest_pt.waiting_group or 0) > 0:
+                    feat_rows = build_feature_rows_for_store_day(
+                        today_pts, include_unlabeled=True
+                    )
+                    if feat_rows and bundle is not None:
+                        live_quantiles = _score_feature_row(bundle, feat_rows[-1])
+                        live_p50 = live_quantiles[1]
+                elif latest_pt.waiting_group == 0:
+                    live_quantiles = (0.0, 0.0, 0.0)
+                    live_p50 = 0.0
             surge_mult, surge_obs = compute_same_day_surge_multiplier(
                 profiles,
                 store_id=store_id,
@@ -609,6 +618,8 @@ def create_app() -> Any:
             weekday=weekday,
             target_date=parsed_date,
             surge_multiplier=surge_mult,
+            now_minute=now_min,
+            live_quantiles=live_quantiles,
         )
         if plan is None:
             return {

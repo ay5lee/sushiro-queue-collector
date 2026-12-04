@@ -190,3 +190,38 @@ def test_same_day_surge_multiplier_detects_2x_surge():
     assert mult >= 1.5
 
 
+def test_plan_visit_anchors_to_live_wait_when_same_day():
+    from predictor.planner import NUM_SLOTS, SLOT_START_MIN, SLOT_STEP_MIN
+
+    # Historical weekend curve says 40m wait at 17:10..18:00
+    hist = [40.0] * NUM_SLOTS
+    profiles = {
+        "slot_start_min": SLOT_START_MIN,
+        "slot_step_min": SLOT_STEP_MIN,
+        "num_slots": NUM_SLOTS,
+        "stores": {
+            "33": {
+                "weekday": {"days": 5, "p20": hist, "p50": hist, "p80": hist, "counts": [50] * NUM_SLOTS},
+                "weekend": {"days": 3, "p20": hist, "p50": hist, "p80": hist, "counts": [30] * NUM_SLOTS},
+                "all": {"days": 8, "p20": hist, "p50": hist, "p80": hist, "counts": [80] * NUM_SLOTS},
+            }
+        },
+    }
+    # At 17:10 HKT, live wait is only 16m (13-21m). User wants to eat at 18:00.
+    # Should NOT recommend 17:10 (already passed); should recommend ~17:30-17:40!
+    plan = plan_visit(
+        profiles,
+        store_id="33",
+        target_time_hhmm="18:00",
+        weekday=4,
+        surge_multiplier=1.49,
+        now_minute=parse_hhmm("17:10"),
+        live_quantiles=(13.0, 16.0, 21.0),
+    )
+    assert plan is not None
+    rec = parse_hhmm(plan["recommended_ticket_time_hkt"])
+    assert rec > parse_hhmm("17:10")
+    assert parse_hhmm("17:20") <= rec <= parse_hhmm("17:45")
+
+
+

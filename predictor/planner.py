@@ -406,6 +406,26 @@ def compute_plan_confidence(
     }
 
 
+def _blend_live(
+    hist: tuple[float, float, float],
+    live: tuple[float, float, float] | None,
+    t_min: float,
+    now_min: int | None,
+    tau_minutes: float = 45.0,
+) -> tuple[float, float, float]:
+    """Smoothly blend live Model v2 prediction at `now_min` into historical curve."""
+    if live is None or now_min is None or t_min < now_min:
+        return hist
+    dt = t_min - now_min
+    w = math.exp(-dt / tau_minutes)
+    p20 = w * live[0] + (1.0 - w) * hist[0]
+    p50 = w * live[1] + (1.0 - w) * hist[1]
+    p80 = w * live[2] + (1.0 - w) * hist[2]
+    p20 = min(p20, p50)
+    p80 = max(p80, p50)
+    return p20, p50, p80
+
+
 def plan_visit(
     profiles: dict[str, Any],
     *,
@@ -414,11 +434,18 @@ def plan_visit(
     weekday: int,
     target_date: date | None = None,
     surge_multiplier: float = 1.0,
+    now_minute: int | None = None,
+    live_quantiles: tuple[float, float, float] | None = None,
 ) -> dict[str, Any] | None:
     """Invert expected wait curve to recommend when to take a ticket.
 
     Finds candidate `t_take <= target_time` (in 5-minute steps) minimizing
     `| (t_take + p50(t_take)) - target_time |`.
+
+    When `now_minute` and `live_quantiles` are provided (same-day planning),
+    anchors `t = now_minute` to the live Model v2 prediction and blends
+    smoothly into the historical curve over ~45–90 minutes so near-term plans
+    never contradict the live wait estimate.
     """
     store_profile = (profiles.get("stores") or {}).get(store_id)
     if not store_profile:
@@ -433,30 +460,43 @@ def plan_visit(
     clamped_target = max(start_min, min(end_min - 5, target_min))
     eff_weekday = target_date.weekday() if target_date is not None else weekday
 
+    # When planning for today, only consider taking a ticket from `now_minute` onward.
+    scan_start = start_min
+    if now_minute is not None:
+        scan_start = max(start_min, min(clamped_target, now_minute))
+
+    candidates: list[int] = [scan_start]
+    # Align subsequent candidates to 5-minute boundaries
+    first_grid = ((scan_start // 5) + 1) * 5
+    t = first_grid
+    while t <= clamped_target:
+        candidates.append(t)
+        t += 5
+
     best_t = clamped_target
     best_diff = float("inf")
     best_tuple = (0.0, 0.0, 0.0, "all", 0)
 
-    # Scan candidate ticket times in 5-minute increments from open up to target_min
-    t = start_min
-    while t <= clamped_target:
-        p20, p50, p80, dt_used, sample_days = _lookup_wait(
+    for cand in candidates:
+        hp20, hp50, hp80, dt_used, sample_days = _lookup_wait(
             store_profile,
             eff_weekday,
-            float(t),
+            float(cand),
             start_min,
             step_min,
             hk_date=target_date,
             surge_multiplier=surge_multiplier,
         )
-        call_p50 = t + p50
+        p20, p50, p80 = _blend_live(
+            (hp20, hp50, hp80), live_quantiles, float(cand), now_minute
+        )
+        call_p50 = cand + p50
         diff = abs(call_p50 - clamped_target)
         # Prefer later ticket time on near-ties (<= 0.5m) so user doesn't arrive early
-        if diff < best_diff - 0.5 or (abs(diff - best_diff) <= 0.5 and t > best_t):
+        if diff < best_diff - 0.5 or (abs(diff - best_diff) <= 0.5 and cand > best_t):
             best_diff = diff
-            best_t = t
+            best_t = cand
             best_tuple = (p20, p50, p80, dt_used, sample_days)
-        t += 5
 
     p20, p50, p80, dt_used, sample_days = best_tuple
     conf = compute_plan_confidence(
@@ -469,7 +509,7 @@ def plan_visit(
     # Build a clean 30-minute curve across the day for UI visualization
     curve: list[dict[str, Any]] = []
     for m in range(11 * 60, 21 * 60 + 30, 30):
-        c20, c50, c80, _, _ = _lookup_wait(
+        hc20, hc50, hc80, _, _ = _lookup_wait(
             store_profile,
             eff_weekday,
             float(m),
@@ -477,6 +517,9 @@ def plan_visit(
             step_min,
             hk_date=target_date,
             surge_multiplier=surge_multiplier,
+        )
+        c20, c50, c80 = _blend_live(
+            (hc20, hc50, hc80), live_quantiles, float(m), now_minute
         )
         curve.append(
             {
