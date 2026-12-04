@@ -11,6 +11,7 @@ Run locally:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from collections import defaultdict
@@ -33,6 +34,7 @@ from .planner import (
     plan_visit,
 )
 from .train import _load_dotenv_database_url, predict_quantiles, train_production_bundle
+from .weather import HKOWeatherCache
 
 logger = logging.getLogger("predictor.serve")
 logging.basicConfig(
@@ -63,6 +65,8 @@ def build_prediction_payload(
         "name_en": store.get("name_en"),
         "name_zh": store.get("name_zh"),
         "region": store.get("region"),
+        "latitude": store.get("latitude"),
+        "longitude": store.get("longitude"),
         "model_ready": model_ready,
     }
     if latest is None:
@@ -271,7 +275,7 @@ def _fetch_active_stores(pool: Any) -> list[dict[str, Any]]:
     with pool.connection() as conn:
         rows = conn.execute(
             """
-            SELECT store_id, name_en, name_zh, region
+            SELECT store_id, name_en, name_zh, region, latitude, longitude
             FROM stores
             WHERE is_active = true
             ORDER BY store_id
@@ -303,6 +307,7 @@ class PredictorState:
         self.last_train_error: str | None = None
         self._last_retrain_date_hk: str | None = None
         self._train_lock = asyncio.Lock()
+        self.weather = HKOWeatherCache()
 
     async def retrain_now(self, reason: str) -> None:
         async with self._train_lock:
@@ -465,11 +470,68 @@ def create_app() -> Any:
                 r["store_id"],
             )
         )
+        weather_obj = state.weather.get()
         return {
             "generated_at_hkt": to_hk(now_utc).strftime("%Y-%m-%d %H:%M:%S HKT"),
+            "hk_date": to_hk(now_utc).strftime("%Y-%m-%d"),
             "model_ready": bundle is not None,
+            "model_version": bundle.get("version") if bundle else None,
+            "cal_metrics": bundle.get("cal_metrics") if bundle else None,
+            "weather": weather_obj.to_dict() if weather_obj else None,
             "stores": results,
         }
+
+    @app.get("/metrics")
+    def metrics_history() -> dict[str, Any]:
+        history_path = state.model_path.parent / "metrics_history.jsonl"
+        entries: list[dict[str, Any]] = []
+        if history_path.exists():
+            for line in history_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except ValueError:
+                    continue
+        return {
+            "count": len(entries),
+            "latest": entries[-1] if entries else None,
+            "history": entries[-60:],
+        }
+
+    @app.get("/manifest.json")
+    def pwa_manifest() -> dict[str, Any]:
+        return {
+            "name": "HK Sushiro Wait Predictor",
+            "short_name": "Sushiro Wait",
+            "start_url": "/",
+            "display": "standalone",
+            "background_color": "#0f172a",
+            "theme_color": "#0f172a",
+            "icons": [
+                {
+                    "src": "/icon.svg",
+                    "sizes": "any",
+                    "type": "image/svg+xml",
+                    "purpose": "any maskable",
+                }
+            ],
+        }
+
+    @app.get("/icon.svg")
+    def pwa_icon() -> Any:
+        from fastapi.responses import Response
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+            '<rect width="128" height="128" rx="28" fill="#0f172a"/>'
+            '<rect x="18" y="62" width="92" height="30" rx="14" fill="#f8fafc"/>'
+            '<path d="M16 64 C24 34, 104 34, 112 64 Z" fill="#f97316"/>'
+            '<path d="M36 46 L48 64 M60 40 L72 64 M84 46 L94 64" stroke="#fed7aa" stroke-width="4" stroke-linecap="round"/>'
+            "</svg>"
+        )
+        return Response(content=svg, media_type="image/svg+xml")
 
     @app.get("/stores/{store_id}/predict")
     def predict_store(
@@ -660,23 +722,37 @@ _DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>HK Sushiro Live Wait Predictor & Visit Planner</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Sushiro Wait" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <title>HK Sushiro Wait Predictor & Visit Planner</title>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc; --accent: #f97316; --good: #22c55e; --warn: #eab308; --border: #334155; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
     .wrap { max-width: 860px; margin: 0 auto; }
     h1 { font-size: 1.35rem; margin: 0 0 4px; }
-    .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 16px; }
+    .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 10px; }
+    .meta-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+    .info-pill { font-size: 0.74rem; color: #cbd5e1; background: var(--card); border: 1px solid var(--border); padding: 3px 9px; border-radius: 999px; }
+    .info-pill.rain { border-color: rgba(56,189,248,0.5); color: #7dd3fc; }
+    .info-pill.warn { border-color: rgba(234,179,8,0.5); color: #fde047; }
+    #activeTicketBanner { background: linear-gradient(90deg, rgba(34,197,94,0.16), var(--card)); border: 1px solid rgba(34,197,94,0.55); border-radius: 11px; padding: 12px 14px; margin-bottom: 14px; display: none; }
     .controls { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; align-items: center; }
     input, select { background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 9px 11px; border-radius: 8px; font-size: 0.92rem; }
-    #search { flex: 1; min-width: 180px; background: var(--card); }
+    #search { flex: 1; min-width: 160px; background: var(--card); }
     #storePanel { background: var(--card); border: 1px solid var(--accent); border-radius: 12px; padding: 14px; margin-bottom: 16px; display: none; }
     .tabs { display: flex; gap: 8px; margin: 10px 0 12px; }
     .tab { background: #334155; color: var(--text); border: 0; padding: 7px 12px; border-radius: 7px; font-size: 0.85rem; font-weight: 600; cursor: pointer; }
     .tab.active { background: var(--accent); color: #fff; }
-    .btn { background: var(--accent); color: #fff; border: 0; padding: 9px 14px; border-radius: 8px; font-weight: 600; cursor: pointer; }
+    .btn { background: var(--accent); color: #fff; border: 0; padding: 9px 13px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 0.88rem; }
+    .btn.secondary { background: #334155; color: var(--text); }
+    .btn.secondary.active { background: #0284c7; color: #fff; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 10px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; cursor: pointer; transition: border-color .15s; }
     .card:hover { border-color: var(--accent); }
@@ -693,6 +769,7 @@ _DASHBOARD_HTML = """<!doctype html>
     .stat-sub { font-size: 0.72rem; color: var(--muted); }
     .name { font-weight: 600; font-size: 0.95rem; }
     .meta { color: var(--muted); font-size: 0.78rem; margin: 2px 0 8px; }
+    .dist { color: #38bdf8; font-weight: 600; }
     .row { display: flex; justify-content: space-between; align-items: baseline; margin-top: 4px; }
     .big { font-size: 1.35rem; font-weight: 700; color: var(--good); }
     .pill { font-size: 0.75rem; color: var(--muted); }
@@ -715,13 +792,22 @@ _DASHBOARD_HTML = """<!doctype html>
 <div class="wrap">
   <h1>🍣 HK Sushiro Wait Predictor & Visit Planner</h1>
   <div class="sub" id="status">Loading live store data…</div>
+  <div class="meta-pills" id="metaPills"></div>
+
+  <div id="activeTicketBanner">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+      <strong id="activeTicketTitle">🎫 Active Ticket</strong>
+      <button class="btn secondary" style="padding:3px 9px;font-size:0.75rem;" onclick="clearActiveTicket()">Clear</button>
+    </div>
+    <div id="activeTicketBody" style="margin-top:5px;font-size:0.9rem;line-height:1.4;"></div>
+  </div>
 
   <div id="storePanel">
     <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
       <strong id="selStoreName"></strong>
       <div style="display:flex; gap:6px; align-items:center;">
         <button id="selPinBtn" class="pin-btn" onclick="togglePinSelected()">☆ Pin</button>
-        <button class="btn" style="background:#334155;padding:4px 10px;" onclick="closePanel()">✕</button>
+        <button class="btn secondary" style="padding:4px 10px;" onclick="closePanel()">✕</button>
       </div>
     </div>
 
@@ -756,7 +842,7 @@ _DASHBOARD_HTML = """<!doctype html>
     <div id="paneTicket" style="display:none;">
       <div class="controls" style="margin-bottom:8px;">
         <input id="ticketInput" type="number" min="1" max="999" placeholder="Your ticket # (e.g. 120)" />
-        <button class="btn" onclick="checkTicket()">Check ETA</button>
+        <button class="btn" onclick="checkTicket()">Track Ticket</button>
       </div>
       <div id="ticketResult" class="sub" style="margin:0;color:var(--text);"></div>
     </div>
@@ -764,6 +850,7 @@ _DASHBOARD_HTML = """<!doctype html>
 
   <div class="controls">
     <input id="search" type="text" placeholder="Filter store name or region…" oninput="render()" />
+    <button id="nearMeBtn" class="btn secondary" onclick="toggleNearMe()">📍 Near Me</button>
     <button class="btn" onclick="loadStores()">Refresh</button>
   </div>
 
@@ -772,9 +859,13 @@ _DASHBOARD_HTML = """<!doctype html>
 
 <script>
 const PIN_STORAGE_KEY = 'sushiro_pinned_stores';
+const TICKET_STORAGE_KEY = 'sushiro_active_ticket';
 let allStores = [];
 let selectedStore = null;
+let currentHkDate = '';
 let pinnedIds = loadPinned();
+let userLoc = null;
+let sortNearMe = false;
 
 function loadPinned() {
   try {
@@ -787,9 +878,25 @@ function loadPinned() {
 }
 
 function savePinned() {
+  try { localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify([...pinnedIds])); } catch (_) {}
+}
+
+function loadActiveTicket() {
   try {
-    localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify([...pinnedIds]));
-  } catch (_) {}
+    const raw = localStorage.getItem(TICKET_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveActiveTicket(obj) {
+  try { localStorage.setItem(TICKET_STORAGE_KEY, JSON.stringify(obj)); } catch (_) {}
+}
+
+function clearActiveTicket() {
+  try { localStorage.removeItem(TICKET_STORAGE_KEY); } catch (_) {}
+  document.getElementById('activeTicketBanner').style.display = 'none';
 }
 
 function togglePin(id, ev) {
@@ -809,6 +916,93 @@ function togglePinSelected() {
   togglePin(selectedStore.store_id);
 }
 
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const toRad = d => d * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+function toggleNearMe() {
+  const btn = document.getElementById('nearMeBtn');
+  if (sortNearMe) {
+    sortNearMe = false;
+    btn.classList.remove('active');
+    btn.textContent = '📍 Near Me';
+    render();
+    return;
+  }
+  if (!navigator.geolocation) {
+    alert('Geolocation is not supported in this browser.');
+    return;
+  }
+  btn.textContent = '📍 Locating…';
+  navigator.geolocation.getCurrentPosition(
+    pos => {
+      userLoc = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+      sortNearMe = true;
+      btn.classList.add('active');
+      btn.textContent = '📍 Nearest';
+      render();
+    },
+    err => {
+      btn.textContent = '📍 Near Me';
+      alert('Could not get location (HTTPS required on iOS): ' + err.message);
+    },
+    { enableHighAccuracy: false, timeout: 8000 }
+  );
+}
+
+function renderMetaPills(data) {
+  const pills = [];
+  if (data.weather) {
+    const w = data.weather;
+    const icon = w.severe_warning ? '⛈️' : (w.is_raining ? '🌧️' : '🌤️');
+    const cls = w.severe_warning ? 'warn' : (w.is_raining ? 'rain' : '');
+    let txt = `${icon} HK ${w.temp_c != null ? w.temp_c + '°C' : ''}`;
+    if (w.max_rainfall_mm >= 1) txt += ` · ${w.max_rainfall_mm}mm rain`;
+    if (w.warnings && w.warnings.length) txt += ` · ${w.warnings[0]}`;
+    pills.push(`<span class="info-pill ${cls}">${txt}</span>`);
+  }
+  if (data.cal_metrics && data.cal_metrics.cal_p50_mae != null) {
+    const m = data.cal_metrics;
+    const vs = m.cal_app_mae != null ? ` vs App ${m.cal_app_mae}m` : '';
+    pills.push(`<span class="info-pill">📊 Model v${data.model_version || 4}: ${m.cal_p50_mae}m MAE${vs}</span>`);
+  }
+  document.getElementById('metaPills').innerHTML = pills.join('');
+}
+
+async function refreshActiveTicketBanner() {
+  const saved = loadActiveTicket();
+  const banner = document.getElementById('activeTicketBanner');
+  if (!saved || (currentHkDate && saved.hk_date && saved.hk_date !== currentHkDate)) {
+    banner.style.display = 'none';
+    return;
+  }
+  try {
+    const res = await fetch(`/stores/${saved.store_id}/predict?ticket=${saved.ticket}`);
+    if (!res.ok) return;
+    const d = await res.json();
+    banner.style.display = 'block';
+    document.getElementById('activeTicketTitle').textContent =
+      `🎫 Ticket #${saved.ticket} · ${d.name_zh || d.name_en || saved.store_id}`;
+    const body = document.getElementById('activeTicketBody');
+    if (d.state === 'already_called') {
+      body.innerHTML = `<strong style="color:var(--warn);">Already called!</strong> (Now calling #${d.called_number})`;
+    } else if (d.prediction) {
+      const p = d.prediction;
+      body.innerHTML =
+        `Now calling <strong>#${d.called_number}</strong> (${d.tickets_ahead} groups ahead) · ` +
+        `Est. <strong style="color:var(--good);">${Math.round(p.p50_min)} min</strong> (around <strong>${p.eta_p50_hkt} HKT</strong>) · ` +
+        `Window ${p.eta_p20_hkt}–${p.eta_p80_hkt}`;
+    } else {
+      body.textContent = `Status: ${d.state}`;
+    }
+  } catch (_) {}
+}
+
 async function loadStores() {
   const statusEl = document.getElementById('status');
   try {
@@ -820,9 +1014,11 @@ async function loadStores() {
     }
     const data = await res.json();
     allStores = data.stores || [];
+    currentHkDate = data.hk_date || '';
     statusEl.textContent =
       `${data.generated_at_hkt} · ${allStores.length} stores · ` +
-      (data.model_ready ? 'Live (tap any store to plan a visit or check your ticket #)' : 'Training initial model (check /health)…');
+      (data.model_ready ? 'Live (tap any store to plan a visit or track your ticket #)' : 'Training initial model (check /health)…');
+    renderMetaPills(data);
     if (selectedStore) {
       const fresh = allStores.find(s => s.store_id === selectedStore.store_id);
       if (fresh) {
@@ -831,6 +1027,7 @@ async function loadStores() {
       }
     }
     render();
+    refreshActiveTicketBanner();
   } catch (err) {
     statusEl.textContent = `Failed to reach /stores: ${err}`;
   }
@@ -882,7 +1079,15 @@ function renderSelectedStats() {
 function render() {
   const q = (document.getElementById('search').value || '').toLowerCase();
   const grid = document.getElementById('grid');
-  const filtered = allStores
+  const withDist = allStores.map(s => {
+    let distKm = null;
+    if (userLoc && s.latitude != null && s.longitude != null) {
+      distKm = haversineKm(userLoc.lat, userLoc.lon, s.latitude, s.longitude);
+    }
+    return { ...s, _distKm: distKm };
+  });
+
+  const filtered = withDist
     .filter(s =>
       (s.name_en || '').toLowerCase().includes(q) ||
       (s.name_zh || '').toLowerCase().includes(q) ||
@@ -893,7 +1098,12 @@ function render() {
       const pa = pinnedIds.has(String(a.store_id)) ? 0 : 1;
       const pb = pinnedIds.has(String(b.store_id)) ? 0 : 1;
       if (pa !== pb) return pa - pb;
-      return 0; // preserve server's busiest-first order within each group
+      if (sortNearMe) {
+        const da = a._distKm != null ? a._distKm : 9999;
+        const db = b._distKm != null ? b._distKm : 9999;
+        return da - db;
+      }
+      return 0;
     });
 
   grid.innerHTML = filtered.map(s => {
@@ -904,12 +1114,13 @@ function render() {
     const app = s.app_wait_min != null ? `App says: ${s.app_wait_min}m` : 'App: —';
     const called = s.called_number != null ? `Called #${s.called_number}` : 'No queue';
     const wg = s.waiting_group != null ? `${s.waiting_group} waiting` : '';
+    const distTxt = s._distKm != null ? ` · <span class="dist">${s._distKm.toFixed(1)} km</span>` : '';
     return `<div class="card ${isPinned ? 'pinned' : ''}" onclick="selectStore('${s.store_id}')">
       <div class="card-head">
         <div class="name">${s.name_zh || s.name_en || s.store_id}</div>
         <button class="pin-btn ${isPinned ? 'active' : ''}" title="${isPinned ? 'Unpin store' : 'Pin store to top'}" onclick="togglePin('${s.store_id}', event)">${isPinned ? '📌' : '☆'}</button>
       </div>
-      <div class="meta">${s.name_en || ''} · ${s.region || ''}</div>
+      <div class="meta">${s.name_en || ''} · ${s.region || ''}${distTxt}</div>
       <div class="row"><span class="big">${main}</span><span class="pill">${band}</span></div>
       <div class="app-diff">${app} · ${called}${wg ? ' · ' + wg : ''}</div>
     </div>`;
@@ -928,7 +1139,11 @@ function selectStore(id) {
   if (!selectedStore) return;
   renderSelectedStats();
   document.getElementById('storePanel').style.display = 'block';
-  document.getElementById('ticketResult').textContent = 'Enter your walk-in ticket number to estimate when you will be called.';
+  const saved = loadActiveTicket();
+  if (saved && saved.store_id === id) {
+    document.getElementById('ticketInput').value = saved.ticket;
+  }
+  document.getElementById('ticketResult').textContent = 'Enter your walk-in ticket number to track it live.';
   runPlan();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -996,6 +1211,7 @@ async function checkTicket() {
   if (!selectedStore) return;
   const t = parseInt(document.getElementById('ticketInput').value, 10);
   if (!t || t < 1) return;
+  saveActiveTicket({ store_id: selectedStore.store_id, ticket: t, hk_date: currentHkDate });
   const res = await fetch(`/stores/${selectedStore.store_id}/predict?ticket=${t}`);
   const d = await res.json();
   const el = document.getElementById('ticketResult');
@@ -1009,6 +1225,7 @@ async function checkTicket() {
   } else {
     el.textContent = `Status: ${d.state}`;
   }
+  refreshActiveTicketBanner();
 }
 
 loadStores();

@@ -110,6 +110,23 @@ def _quantile(sorted_vals: Sequence[float], q: float) -> float:
     return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
 
 
+def _weighted_quantile(pairs: Sequence[tuple[float, float]], q: float) -> float:
+    """Compute weighted quantile from `(value, weight)` pairs."""
+    if not pairs:
+        return 0.0
+    ordered = sorted(pairs, key=lambda x: x[0])
+    total_w = sum(w for _, w in ordered)
+    if total_w <= 0:
+        return _quantile([v for v, _ in ordered], q)
+    target = q * total_w
+    acc = 0.0
+    for val, w in ordered:
+        acc += w
+        if acc >= target:
+            return float(val)
+    return float(ordered[-1][0])
+
+
 def _slot_index(minute_of_day: int) -> int | None:
     if minute_of_day < SLOT_START_MIN or minute_of_day >= SLOT_END_MIN:
         return None
@@ -157,6 +174,7 @@ def build_visit_profiles(
     points: Sequence[SnapshotPoint],
     *,
     max_gap_minutes: float = 5.0,
+    recency_half_life_days: float = 14.0,
 ) -> dict[str, Any]:
     """Build compact per-store 15-minute P20/P50/P80 wait profiles for visit planning.
 
@@ -164,21 +182,34 @@ def build_visit_profiles(
       - `waiting_group > 0` snapshots labeled with realized `actual_wait_min`
       - `waiting_group == 0` snapshots (when store is open) as `0.0` min wait
     so off-peak afternoon / morning periods accurately forecast ~0m wait.
+
+    Applies exponential recency weighting (`recency_half_life_days`, default 14d)
+    so the planner adapts quickly to new monthly Sushiro promo regimes.
     """
     by_store_day: dict[tuple[str, str], list[SnapshotPoint]] = defaultdict(list)
     for pt in points:
         hk_date = to_hk(pt.polled_at).strftime("%Y-%m-%d")
         by_store_day[(pt.store_id, hk_date)].append(pt)
 
-    # Buckets: (store_id, day_type, slot_idx) -> list[actual_wait_min]
-    # Also track "all" as fallback when a specific day_type has sparse data.
-    buckets: dict[tuple[str, str, int], list[float]] = defaultdict(list)
+    if by_store_day:
+        latest_date = max(date.fromisoformat(d) for _, d in by_store_day.keys())
+    else:
+        latest_date = date.today()
+
+    # Buckets: (store_id, day_type, slot_idx) -> list[(actual_wait_min, weight)]
+    buckets: dict[tuple[str, str, int], list[tuple[float, float]]] = defaultdict(list)
     day_counts: dict[tuple[str, str], set[str]] = defaultdict(set)
     store_ids: set[str] = set()
 
     for (store_id, hk_date), day_pts in by_store_day.items():
         store_ids.add(store_id)
         hk_d = date.fromisoformat(hk_date)
+        age_days = max(0, (latest_date - hk_d).days)
+        weight = (
+            math.pow(0.5, age_days / recency_half_life_days)
+            if recency_half_life_days > 0
+            else 1.0
+        )
 
         # 1. Ground-truth waits for waiting_group > 0
         labels, _ = build_store_day_labels(day_pts, max_gap_minutes=max_gap_minutes)
@@ -190,8 +221,8 @@ def build_visit_profiles(
             if slot is None:
                 continue
             dt = day_type_for(lbl.weekday, mod, hk_d)
-            buckets[(store_id, dt, slot)].append(lbl.actual_wait_min)
-            buckets[(store_id, "all", slot)].append(lbl.actual_wait_min)
+            buckets[(store_id, dt, slot)].append((lbl.actual_wait_min, weight))
+            buckets[(store_id, "all", slot)].append((lbl.actual_wait_min, weight))
             day_counts[(store_id, dt)].add(hk_date)
             day_counts[(store_id, "all")].add(hk_date)
 
@@ -205,8 +236,8 @@ def build_visit_profiles(
             if slot is None:
                 continue
             dt = day_type_for(hk_dt.weekday(), mod, hk_d)
-            buckets[(store_id, dt, slot)].append(0.0)
-            buckets[(store_id, "all", slot)].append(0.0)
+            buckets[(store_id, dt, slot)].append((0.0, weight))
+            buckets[(store_id, "all", slot)].append((0.0, weight))
             day_counts[(store_id, dt)].add(hk_date)
             day_counts[(store_id, "all")].add(hk_date)
 
@@ -222,11 +253,10 @@ def build_visit_profiles(
             for slot in range(NUM_SLOTS):
                 vals = buckets.get((sid, dt, slot))
                 if vals and len(vals) >= 3:
-                    sv = sorted(vals)
-                    raw_p20.append(_quantile(sv, 0.20))
-                    raw_p50.append(_quantile(sv, 0.50))
-                    raw_p80.append(_quantile(sv, 0.80))
-                    counts.append(len(sv))
+                    raw_p20.append(_weighted_quantile(vals, 0.20))
+                    raw_p50.append(_weighted_quantile(vals, 0.50))
+                    raw_p80.append(_weighted_quantile(vals, 0.80))
+                    counts.append(len(vals))
                 else:
                     raw_p20.append(None)
                     raw_p50.append(None)

@@ -224,4 +224,37 @@ def test_plan_visit_anchors_to_live_wait_when_same_day():
     assert parse_hhmm("17:20") <= rec <= parse_hhmm("17:45")
 
 
+def test_visit_profiles_recency_weighting_favors_recent_days():
+    # Old Tuesday (28 days ago): 15m wait; Recent Tuesday (today): 60m wait
+    old_pts = [
+        SnapshotPoint(
+            "43",
+            _hk(2026, 11, 3, 18, 0) + timedelta(minutes=m),
+            wait_minutes=15,
+            called_number=100 + m,
+            waiting_group=15,
+            queue_number=115 + m,
+            store_status="OPEN",
+        )
+        for m in range(0, 120)
+    ]
+    new_pts = [
+        SnapshotPoint(
+            "43",
+            _hk(2026, 12, 1, 18, 0) + timedelta(minutes=m),
+            wait_minutes=60,
+            called_number=100 + m,
+            waiting_group=60,
+            queue_number=160 + m,
+            store_status="OPEN",
+        )
+        for m in range(0, 140)
+    ]
+    profiles = build_visit_profiles(old_pts + new_pts, recency_half_life_days=7.0)
+    # 18:30 slot (index 32) should reflect the much higher recent wait (> 45m), not 15m
+    p50_1830 = profiles["stores"]["43"]["weekday"]["p50"][32]
+    assert p50_1830 >= 45.0
+
+
+
 

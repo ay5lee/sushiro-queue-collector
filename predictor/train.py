@@ -186,8 +186,16 @@ def train_production_bundle(
         m_cal = compute_error_metrics(
             [(float(cal_p50[i]), float(y_cal[i])) for i in range(len(y_cal))]
         )
+        m_app_cal = compute_error_metrics(
+            [
+                (float(cal_rows[i].app_wait_min), float(y_cal[i]))
+                for i in range(len(cal_rows))
+                if cal_rows[i].app_wait_min is not None
+            ]
+        )
         cal_metrics = {
             "cal_p50_mae": round(m_cal.mae, 2) if m_cal else None,
+            "cal_app_mae": round(m_app_cal.mae, 2) if m_app_cal else None,
             "cal_p80_cov_pct": round(float(np.mean(y_cal <= cal_p80)) * 100.0, 1),
         }
 
@@ -211,10 +219,26 @@ def train_production_bundle(
     }
 
     if output_path is not None:
+        import json
+
         output_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
         joblib.dump(bundle, tmp_path)
         tmp_path.replace(output_path)
+
+        # Append compact drift / accuracy tracking entry alongside the model bundle
+        history_path = output_path.parent / "metrics_history.jsonl"
+        entry = {
+            "trained_at": bundle["trained_at"],
+            "version": bundle["version"],
+            "fit_days": len(fit_dates),
+            "cal_days": len(cal_dates),
+            "train_rows": len(fit_rows),
+            "store_count": len(store_to_idx),
+            **(cal_metrics or {}),
+        }
+        with history_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
 
     return bundle
 
