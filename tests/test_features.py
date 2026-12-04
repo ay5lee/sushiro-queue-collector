@@ -9,7 +9,7 @@ from predictor.features import (
     build_feature_rows_for_store_day,
 )
 from predictor.labels import SnapshotPoint
-from predictor.train import split_chronological
+from predictor.train import split_chronological, split_fit_cal_val
 
 
 def _ts(day: int, minute: int) -> datetime:
@@ -106,3 +106,24 @@ def test_split_chronological_no_date_overlap():
     assert max(train_dates) < min(val_dates)
     assert all(r.hk_date in set(val_dates) for r in val_rows)
     assert all(r.hk_date in set(train_dates) for r in train_rows)
+
+
+def test_split_fit_cal_val_strict_order():
+    all_rows = []
+    for day in range(24, 31):  # 7 distinct days
+        pts = [
+            SnapshotPoint("43", _ts(day, m), 10, called_number=10 + m, waiting_group=2, queue_number=12 + m)
+            for m in range(0, 10)
+        ]
+        all_rows.extend(build_feature_rows_for_store_day(pts))
+
+    fit_r, cal_r, val_r, fit_d, cal_d, val_d = split_fit_cal_val(
+        all_rows, cal_days=2, val_days=2
+    )
+    assert len(fit_d) == 3
+    assert len(cal_d) == 2
+    assert len(val_d) == 2
+    assert max(fit_d) < min(cal_d)
+    assert max(cal_d) < min(val_d)
+    assert len(fit_r) + len(cal_r) + len(val_r) == len(all_rows)
+

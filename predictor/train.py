@@ -1,11 +1,13 @@
 """Step 2 & 3: Train and chronologically validate wait-time prediction models.
 
-Trains quantile HistGradientBoostingRegressor models (P20 / P50 / P80) on
-historical Postgres snapshots, holds out the most recent `--val-days` HK days
-for leak-free evaluation, and benchmarks directly against Sushiro's app estimate.
+Model v2 predicts `minutes_per_group = actual_wait_min / waiting_group` weighted
+by `waiting_group` (mathematically equivalent to exact minutes-space pinball loss
+while preventing tree-leaf compression on 60m+ queues), and applies normalized
+Conformalized Quantile Regression (CQR) on a held-out chronological calibration
+window so P20/P80 intervals hit their target coverage.
 
 Usage:
-  DATABASE_URL=postgresql://... python -m predictor.train --val-days 3
+  DATABASE_URL=postgresql://... python -m predictor.train --val-days 3 --cal-days 2
 """
 
 from __future__ import annotations
@@ -65,6 +67,100 @@ def split_chronological(
     train_rows = [r for r in rows if r.hk_date not in val_set]
     val_rows = [r for r in rows if r.hk_date in val_set]
     return train_rows, val_rows, train_date_list, val_date_list
+
+
+def split_fit_cal_val(
+    rows: Sequence[FeatureRow], *, cal_days: int, val_days: int
+) -> tuple[
+    list[FeatureRow],
+    list[FeatureRow],
+    list[FeatureRow],
+    list[str],
+    list[str],
+    list[str],
+]:
+    """Chronological 3-way split: fit_days -> cal_days -> val_days."""
+    train_rows, val_rows, _, val_dates = split_chronological(rows, val_days=val_days)
+    if cal_days <= 0:
+        fit_dates = sorted({r.hk_date for r in train_rows})
+        return train_rows, [], val_rows, fit_dates, [], val_dates
+    fit_rows, cal_rows, fit_dates, cal_dates = split_chronological(
+        train_rows, val_days=cal_days
+    )
+    return fit_rows, cal_rows, val_rows, fit_dates, cal_dates, val_dates
+
+
+def compute_conformal_scales(
+    y_cal: Any,
+    raw_p20: Any,
+    raw_p50: Any,
+    raw_p80: Any,
+) -> dict[str, float]:
+    """Compute normalized CQR offsets so P(y <= P80) ~= 0.80 and P(y >= P20) ~= 0.80."""
+    import numpy as np
+
+    if len(y_cal) == 0:
+        return {"delta_lo": 0.0, "delta_hi": 0.0, "scale_floor": 5.0}
+
+    scale_floor = 5.0
+    scale = np.maximum(raw_p50, scale_floor)
+
+    # One-sided conformal scores:
+    #   hi: y <= raw_p80 + delta_hi * scale  <=>  (y - raw_p80) / scale <= delta_hi
+    #   lo: y >= raw_p20 - delta_lo * scale  <=>  (raw_p20 - y) / scale <= delta_lo
+    hi_scores = (y_cal - raw_p80) / scale
+    lo_scores = (raw_p20 - y_cal) / scale
+
+    delta_hi = float(np.quantile(hi_scores, 0.80))
+    delta_lo = float(np.quantile(lo_scores, 0.80))
+    return {
+        "delta_lo": delta_lo,
+        "delta_hi": delta_hi,
+        "scale_floor": scale_floor,
+    }
+
+
+def apply_conformal_calibration(
+    raw_p20: Any,
+    raw_p50: Any,
+    raw_p80: Any,
+    cal: dict[str, float],
+) -> tuple[Any, Any, Any]:
+    """Apply conformal calibration and enforce 0 <= p20 <= p50 <= p80."""
+    import numpy as np
+
+    p50 = np.clip(raw_p50, 0.0, None)
+    scale = np.maximum(p50, cal.get("scale_floor", 5.0))
+    p20 = np.clip(raw_p20 - cal.get("delta_lo", 0.0) * scale, 0.0, None)
+    p80 = np.clip(raw_p80 + cal.get("delta_hi", 0.0) * scale, 0.0, None)
+
+    p20 = np.minimum(p20, p50)
+    p80 = np.maximum(p80, p50)
+    return p20, p50, p80
+
+
+def predict_quantiles(
+    bundle: dict[str, Any],
+    X: Any,
+    waiting_groups: Any,
+) -> tuple[Any, Any, Any]:
+    """Run P20 / P50 / P80 inference from a saved model bundle."""
+    import numpy as np
+
+    models = bundle["models"]
+    target_mode = bundle.get("target_mode", "rate")
+
+    raw_preds: dict[str, Any] = {}
+    for name in ("p20", "p50", "p80"):
+        pred = np.clip(models[name].predict(X), 0.0, None)
+        if target_mode == "rate":
+            pred = pred * waiting_groups
+        raw_preds[name] = pred
+
+    cal = bundle.get("conformal") or {"delta_lo": 0.0, "delta_hi": 0.0, "scale_floor": 5.0}
+    return apply_conformal_calibration(
+        raw_preds["p20"], raw_preds["p50"], raw_preds["p80"], cal
+    )
 
 
 def _fetch_snapshots_and_stores(
@@ -138,19 +234,20 @@ def _fetch_snapshots_and_stores(
 
 def _to_matrix(
     rows: Sequence[FeatureRow], store_to_idx: dict[str, int]
-) -> tuple[Any, Any]:
+) -> tuple[Any, Any, Any]:
     import numpy as np
 
     n = len(rows)
     d = len(ALL_FEATURES)
     X = np.empty((n, d), dtype=np.float32)
     y = np.empty(n, dtype=np.float32)
+    wg = np.empty(n, dtype=np.float32)
     for i, r in enumerate(rows):
         X[i, :-1] = r.values
-        # Unknown stores at inference time map to NaN (handled natively by HGBR).
         X[i, -1] = float(store_to_idx[r.store_id]) if r.store_id in store_to_idx else np.nan
         y[i] = float(r.actual_wait_min) if r.actual_wait_min is not None else np.nan
-    return X, y
+        wg[i] = float(r.values[0])  # waiting_group is index 0
+    return X, y, wg
 
 
 def _fmt_row(label: str, m: ErrorMetrics | None) -> str:
@@ -179,7 +276,7 @@ def _fmt_compare(label: str, app_m: ErrorMetrics | None, mod_m: ErrorMetrics | N
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Train & validate HK Sushiro wait-time quantile models."
+        description="Train & validate HK Sushiro wait-time quantile models (v2)."
     )
     parser.add_argument("--database-url", default=None)
     parser.add_argument("--days", type=int, default=None, help="Load only last N days")
@@ -187,13 +284,25 @@ def main() -> int:
         "--val-days",
         type=int,
         default=3,
-        help="Number of most recent HK days to hold out for validation (default: 3)",
+        help="Most recent HK days held out for final validation (default: 3)",
+    )
+    parser.add_argument(
+        "--cal-days",
+        type=int,
+        default=2,
+        help="Most recent pre-val HK days used for conformal calibration (default: 2)",
+    )
+    parser.add_argument(
+        "--target-mode",
+        choices=("rate", "minutes"),
+        default="rate",
+        help="Predict 'rate' (minutes_per_group * waiting_group) or raw 'minutes' (default: rate)",
     )
     parser.add_argument(
         "--max-iter",
         type=int,
-        default=300,
-        help="Max boosting iterations per quantile model (default: 300)",
+        default=250,
+        help="Boosting iterations per quantile model (default: 250)",
     )
     parser.add_argument(
         "--output",
@@ -243,50 +352,70 @@ def main() -> int:
     for pts in by_store_day.values():
         all_rows.extend(build_feature_rows_for_store_day(pts))
 
-    train_rows, val_rows, train_dates, val_dates = split_chronological(
-        all_rows, val_days=args.val_days
+    fit_rows, cal_rows, val_rows, fit_dates, cal_dates, val_dates = split_fit_cal_val(
+        all_rows, cal_days=args.cal_days, val_days=args.val_days
     )
 
-    store_ids = sorted({r.store_id for r in train_rows})
+    store_ids = sorted({r.store_id for r in fit_rows})
     store_to_idx = {sid: idx for idx, sid in enumerate(store_ids)}
 
-    X_train, y_train = _to_matrix(train_rows, store_to_idx)
-    X_val, y_val = _to_matrix(val_rows, store_to_idx)
+    X_fit, y_fit, wg_fit = _to_matrix(fit_rows, store_to_idx)
+    X_cal, y_cal, wg_cal = _to_matrix(cal_rows, store_to_idx)
+    X_val, y_val, wg_val = _to_matrix(val_rows, store_to_idx)
 
     print("=" * 84)
-    print("DATASET & CHRONOLOGICAL SPLIT")
+    print("DATASET & CHRONOLOGICAL 3-WAY SPLIT")
     print("=" * 84)
-    print(f"  Train days ({len(train_dates)}): {train_dates[0]} .. {train_dates[-1]}  ({len(train_rows):,} rows)")
-    print(f"  Val days   ({len(val_dates)}): {val_dates[0]} .. {val_dates[-1]}  ({len(val_rows):,} rows)")
-    print(f"  Features   ({len(ALL_FEATURES)}): {len(NUMERIC_FEATURES)} numeric + store_id (categorical)")
+    print(f"  Fit days ({len(fit_dates)}): {fit_dates[0]} .. {fit_dates[-1]}  ({len(fit_rows):,} rows)")
+    if cal_dates:
+        print(f"  Cal days ({len(cal_dates)}): {cal_dates[0]} .. {cal_dates[-1]}  ({len(cal_rows):,} rows)")
+    print(f"  Val days ({len(val_dates)}): {val_dates[0]} .. {val_dates[-1]}  ({len(val_rows):,} rows)")
+    print(f"  Target mode:  {args.target_mode} | Features ({len(ALL_FEATURES)}): {len(NUMERIC_FEATURES)} numeric + store_id")
+
+    if args.target_mode == "rate":
+        y_fit_target = y_fit / np.maximum(wg_fit, 1.0)
+        fit_weights = wg_fit
+    else:
+        y_fit_target = y_fit
+        fit_weights = None
 
     cat_idx = [len(NUMERIC_FEATURES)]
     models: dict[str, Any] = {}
-    preds: dict[str, Any] = {}
+    raw_cal: dict[str, Any] = {}
+    raw_val: dict[str, Any] = {}
 
     for name, q in (("p20", 0.20), ("p50", 0.50), ("p80", 0.80)):
-        print(f"Training {name} quantile model (q={q:.2f})...")
+        print(f"Training {name} quantile model (q={q:.2f}, target={args.target_mode})...")
         reg = HistGradientBoostingRegressor(
             loss="quantile",
             quantile=q,
             max_iter=args.max_iter,
             learning_rate=0.05,
             max_leaf_nodes=31,
-            min_samples_leaf=40,
-            l2_regularization=1.0,
+            min_samples_leaf=50,
+            l2_regularization=2.0,
             categorical_features=cat_idx,
-            early_stopping=True,
-            validation_fraction=0.1,
+            early_stopping=False,
             random_state=42,
         )
-        reg.fit(X_train, y_train)
+        reg.fit(X_fit, y_fit_target, sample_weight=fit_weights)
         models[name] = reg
-        preds[name] = np.clip(reg.predict(X_val), 0.0, None)
 
-    # Enforce monotonic quantiles p20 <= p50 <= p80
-    p50 = preds["p50"]
-    p20 = np.minimum(preds["p20"], p50)
-    p80 = np.maximum(preds["p80"], p50)
+        pred_val = np.clip(reg.predict(X_val), 0.0, None)
+        pred_cal = np.clip(reg.predict(X_cal), 0.0, None) if len(X_cal) else np.array([])
+        if args.target_mode == "rate":
+            pred_val = pred_val * wg_val
+            pred_cal = pred_cal * wg_cal if len(X_cal) else pred_cal
+        raw_val[name] = pred_val
+        raw_cal[name] = pred_cal
+
+    # Conformal calibration on unseen cal_days
+    conformal = compute_conformal_scales(
+        y_cal, raw_cal["p20"], raw_cal["p50"], raw_cal["p80"]
+    )
+    p20, p50, p80 = apply_conformal_calibration(
+        raw_val["p20"], raw_val["p50"], raw_val["p80"], conformal
+    )
 
     # Evaluate on held-out validation days
     app_pairs = [
@@ -299,21 +428,30 @@ def main() -> int:
     m_app = compute_error_metrics(app_pairs)
     m_mod = compute_error_metrics(mod_pairs)
 
+    raw_cov_p80 = float(np.mean(y_val <= np.maximum(raw_val["p80"], p50))) * 100.0
     cov_p80 = float(np.mean(y_val <= p80)) * 100.0
+    cov_p20 = float(np.mean(y_val >= p20)) * 100.0
     cov_band = float(np.mean((y_val >= p20) & (y_val <= p80))) * 100.0
     avg_width = float(np.mean(p80 - p20))
 
     print("\n" + "=" * 84)
-    print("HELD-OUT VALIDATION RESULTS (App Baseline vs. Model P50)")
+    print("HELD-OUT VALIDATION RESULTS (App Baseline vs. Model v2 P50)")
     print("=" * 84)
     print(_fmt_row("Baseline 0: App wait", m_app))
-    print(_fmt_row("Model v1: HGBR P50", m_mod))
+    print(_fmt_row(f"Model v2 ({args.target_mode}) P50", m_mod))
     if m_app and m_mod:
         pct_gain = 100.0 * (m_app.mae - m_mod.mae) / m_app.mae
         print(f"\n  Overall MAE improvement: {m_app.mae:.1f}m -> {m_mod.mae:.1f}m ({pct_gain:+.1f}%)")
     print(
-        f"  Interval calibration:    actual <= P80: {cov_p80:.1f}% (target ~80%) | "
-        f"in [P20, P80]: {cov_band:.1f}% (target ~60%, avg width {avg_width:.1f}m)"
+        f"  Conformal offsets:       delta_lo={conformal['delta_lo']:+.3f} | "
+        f"delta_hi={conformal['delta_hi']:+.3f}"
+    )
+    print(
+        f"  P80 coverage (target 80%): raw={raw_cov_p80:.1f}% -> calibrated={cov_p80:.1f}%"
+    )
+    print(
+        f"  Band [P20, P80]:           actual >= P20: {cov_p20:.1f}% (target 80%) | "
+        f"in band: {cov_band:.1f}% (target 60%, avg width {avg_width:.1f}m)"
     )
 
     # Breakdown by wait bucket & time of day
@@ -369,7 +507,7 @@ def main() -> int:
 
     if store_app_ranked:
         print("\n" + "=" * 84)
-        print("TOP 5 WORST-APP STORES ON VAL SET (App vs. Model)")
+        print("TOP 5 WORST-APP STORES ON VAL SET (App vs. Model v2)")
         print("=" * 84)
         for sid, em_app in sorted(store_app_ranked, key=lambda x: x[1].mae, reverse=True)[:5]:
             info = stores.get(sid, {})
@@ -380,17 +518,21 @@ def main() -> int:
     if not args.no_save:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         bundle = {
-            "version": 1,
+            "version": 2,
+            "target_mode": args.target_mode,
             "trained_at": datetime.now(timezone.utc).isoformat(),
-            "train_dates": train_dates,
+            "fit_dates": fit_dates,
+            "cal_dates": cal_dates,
             "val_dates": val_dates,
             "feature_names": list(ALL_FEATURES),
             "store_to_idx": store_to_idx,
             "models": models,
+            "conformal": conformal,
             "val_metrics": {
                 "app": m_app.__dict__ if m_app else None,
                 "model_p50": m_mod.__dict__ if m_mod else None,
                 "cov_p80_pct": round(cov_p80, 2),
+                "cov_p20_pct": round(cov_p20, 2),
                 "cov_band_pct": round(cov_band, 2),
             },
         }
