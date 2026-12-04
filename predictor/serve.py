@@ -689,13 +689,23 @@ let allStores = [];
 let selectedStore = null;
 
 async function loadStores() {
-  const res = await fetch('/stores');
-  const data = await res.json();
-  allStores = data.stores || [];
-  document.getElementById('status').textContent =
-    `${data.generated_at_hkt} · ${allStores.length} stores · ` +
-    (data.model_ready ? 'Live (tap any store to plan a visit or check your ticket #)' : 'Training model…');
-  render();
+  const statusEl = document.getElementById('status');
+  try {
+    const res = await fetch('/stores');
+    if (!res.ok) {
+      const text = await res.text();
+      statusEl.textContent = `Error loading /stores (HTTP ${res.status}): ${text.slice(0, 180)}`;
+      return;
+    }
+    const data = await res.json();
+    allStores = data.stores || [];
+    statusEl.textContent =
+      `${data.generated_at_hkt} · ${allStores.length} stores · ` +
+      (data.model_ready ? 'Live (tap any store to plan a visit or check your ticket #)' : 'Training initial model (check /health)…');
+    render();
+  } catch (err) {
+    statusEl.textContent = `Failed to reach /stores: ${err}`;
+  }
 }
 
 function render() {
