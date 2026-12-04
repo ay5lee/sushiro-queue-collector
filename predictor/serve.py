@@ -368,19 +368,25 @@ def create_app() -> Any:
         )
         if state.model_path.exists():
             try:
-                state.bundle = joblib.load(state.model_path)
-                logger.info("Loaded model bundle from %s", state.model_path)
+                loaded = joblib.load(state.model_path)
+                if (
+                    int(loaded.get("version", 0)) >= 4
+                    and "visit_profiles" in loaded
+                    and list(loaded.get("feature_names") or []) == list(ALL_FEATURES)
+                ):
+                    state.bundle = loaded
+                    logger.info("Loaded model bundle from %s", state.model_path)
+                else:
+                    logger.info(
+                        "Found older/incompatible model bundle (version=%s); retraining in background",
+                        loaded.get("version"),
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to load %s (%s); will retrain", state.model_path, exc)
 
         bg_tasks: list[asyncio.Task[Any]] = []
-        if (
-            state.bundle is None
-            or "visit_profiles" not in state.bundle
-            or int(state.bundle.get("version", 0)) < 4
-        ):
-            reason = "cold_start" if state.bundle is None else "upgrade_to_v4"
-            bg_tasks.append(asyncio.create_task(state.retrain_now(reason=reason)))
+        if state.bundle is None:
+            bg_tasks.append(asyncio.create_task(state.retrain_now(reason="cold_start_or_upgrade")))
         if state.retrain_enabled:
             bg_tasks.append(asyncio.create_task(_nightly_retrain_loop()))
 
