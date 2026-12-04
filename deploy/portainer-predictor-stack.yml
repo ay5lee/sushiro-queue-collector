@@ -1,0 +1,40 @@
+# Portainer Stack 2 (Predictor API + Web UI) — independent of the collector stack.
+#
+# Image: ghcr.io/ay5lee/sushiro-queue-collector-predictor:latest
+# Repo:  https://github.com/ay5lee/sushiro-queue-collector
+#
+# Prerequisites:
+# - Stack 1 (deploy/portainer-stack.yml) must be deployed first so the shared
+#   Docker network `sushiro_net` and Postgres host `sushiro-db` exist.
+#
+# GitOps / Portainer:
+# 1. Create a NEW stack from the same Git repo.
+#    Set Compose path to: deploy/portainer-predictor-stack.yml
+# 2. Set stack environment variables from deploy/portainer-predictor.env.example
+#    (at least DATABASE_URL pointing to sushiro-db with your POSTGRES_PASSWORD).
+# 3. Redeploying this stack will NEVER restart Postgres or interrupt the poller.
+
+services:
+  predictor:
+    image: ghcr.io/ay5lee/sushiro-queue-collector-predictor:latest
+    ports:
+      - "${PREDICTOR_PORT:-8123}:8000"
+    networks:
+      - sushiro_net
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://sushiro:sushiro@sushiro-db:5432/sushiro_queue}
+      MODEL_PATH: /app/models/wait_model.joblib
+      RETRAIN_HOUR_HK: ${RETRAIN_HOUR_HK:-3}
+      TRAIN_LOOKBACK_DAYS: ${TRAIN_LOOKBACK_DAYS:-60}
+      RETRAIN_ENABLED: ${RETRAIN_ENABLED:-1}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - sushiro_models:/app/models
+    restart: unless-stopped
+
+networks:
+  sushiro_net:
+    external: true
+
+volumes:
+  sushiro_models:
