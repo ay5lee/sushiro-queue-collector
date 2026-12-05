@@ -839,7 +839,7 @@ _DASHBOARD_HTML = """<!doctype html>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc; --accent: #f97316; --good: #22c55e; --warn: #eab308; --border: #334155; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif; background: var(--bg); color: var(--text); padding: calc(16px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) calc(24px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px)); }
     .wrap { max-width: 860px; margin: 0 auto; }
     .top-bar { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
     h1 { font-size: 1.3rem; margin: 0 0 4px; }
