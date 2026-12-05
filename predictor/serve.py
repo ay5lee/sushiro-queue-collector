@@ -558,6 +558,20 @@ def create_app() -> Any:
             "history": entries[-60:],
         }
 
+    static_dir = Path(__file__).resolve().parent / "static"
+
+    def _serve_png(filename: str) -> Any:
+        from fastapi.responses import Response
+
+        path = static_dir / filename
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="Icon not found")
+        return Response(
+            content=path.read_bytes(),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @app.get("/manifest.json")
     def pwa_manifest() -> dict[str, Any]:
         return {
@@ -569,13 +583,39 @@ def create_app() -> Any:
             "theme_color": "#0f172a",
             "icons": [
                 {
+                    "src": "/icon-192.png",
+                    "sizes": "192x192",
+                    "type": "image/png",
+                    "purpose": "any maskable",
+                },
+                {
+                    "src": "/icon-512.png",
+                    "sizes": "512x512",
+                    "type": "image/png",
+                    "purpose": "any maskable",
+                },
+                {
                     "src": "/icon.svg",
                     "sizes": "any",
                     "type": "image/svg+xml",
-                    "purpose": "any maskable",
-                }
+                    "purpose": "any",
+                },
             ],
         }
+
+    @app.get("/apple-touch-icon.png")
+    @app.get("/apple-touch-icon-precomposed.png")
+    def apple_touch_icon() -> Any:
+        return _serve_png("apple-touch-icon.png")
+
+    @app.get("/icon-192.png")
+    @app.get("/favicon.ico")
+    def icon_192() -> Any:
+        return _serve_png("icon-192.png")
+
+    @app.get("/icon-512.png")
+    def icon_512() -> Any:
+        return _serve_png("icon-512.png")
 
     @app.get("/icon.svg")
     def pwa_icon() -> Any:
@@ -793,8 +833,8 @@ _DASHBOARD_HTML = """<!doctype html>
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Sushiro Wait" />
   <link rel="manifest" href="/manifest.json" />
-  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <title>HK Sushiro Wait Predictor & Visit Planner</title>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc; --accent: #f97316; --good: #22c55e; --warn: #eab308; --border: #334155; }
