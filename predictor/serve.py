@@ -575,8 +575,8 @@ def create_app() -> Any:
     @app.get("/manifest.json")
     def pwa_manifest() -> dict[str, Any]:
         return {
-            "name": "HK Sushiro Wait Predictor",
-            "short_name": "Sushiro Wait",
+            "name": "Sushiro Smart Queue",
+            "short_name": "Sushiro Queue",
             "start_url": "/",
             "display": "standalone",
             "background_color": "#0f172a",
@@ -831,11 +831,11 @@ _DASHBOARD_HTML = """<!doctype html>
   <meta name="theme-color" content="#0f172a" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="Sushiro Wait" />
+  <meta name="apple-mobile-web-app-title" content="Sushiro Queue" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-  <title>HK Sushiro Wait Predictor & Visit Planner</title>
+  <title>Sushiro Smart Queue · 壽司郎攞飛攻略</title>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc; --accent: #f97316; --good: #22c55e; --warn: #eab308; --border: #334155; }
     * { box-sizing: border-box; }
@@ -901,7 +901,7 @@ _DASHBOARD_HTML = """<!doctype html>
 <body>
 <div class="wrap">
   <div class="top-bar">
-    <h1 id="appTitle">🍣 HK Sushiro Wait Predictor & Visit Planner</h1>
+    <h1 id="appTitle">🍣 Sushiro Smart Queue</h1>
     <button id="langBtn" class="lang-btn" onclick="toggleLang()">繁體中文</button>
   </div>
   <div class="sub" id="status">Loading live store data…</div>
@@ -977,7 +977,7 @@ const LANG_STORAGE_KEY = 'sushiro_lang';
 
 const I18N = {
   en: {
-    title: '🍣 HK Sushiro Wait Predictor & Visit Planner',
+    title: '🍣 Sushiro Smart Queue',
     toggleBtn: '繁體中文',
     loading: 'Loading live store data…',
     storesWord: 'stores',
@@ -1033,7 +1033,7 @@ const I18N = {
     modelLbl: (v, mae, appMae) => `📊 Model v${v}: ${mae}m MAE${appMae != null ? ' vs App ' + appMae + 'm' : ''}`,
   },
   zh: {
-    title: '🍣 香港壽司郎輪候預測及到訪規劃',
+    title: '🍣 壽司郎攞飛攻略',
     toggleBtn: 'EN',
     loading: '正在載入即時分店數據…',
     storesWord: '間分店',
