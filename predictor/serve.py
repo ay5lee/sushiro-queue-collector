@@ -934,18 +934,8 @@ _DASHBOARD_HTML = """<!doctype html>
     <div id="panePlan">
       <div class="controls" style="margin-bottom:8px;">
         <label id="eatAtLbl" class="pill">Eat at:</label>
-        <input id="planTime" type="time" value="19:30" />
-        <select id="planDay" onchange="document.getElementById('planDate').value=''; runPlan();">
-          <option value="today">Today</option>
-          <option value="mon">Monday</option>
-          <option value="tue">Tuesday</option>
-          <option value="wed">Wednesday</option>
-          <option value="thu">Thursday</option>
-          <option value="fri">Friday</option>
-          <option value="sat">Saturday</option>
-          <option value="sun">Sunday</option>
-        </select>
-        <input id="planDate" type="date" title="Optional specific date (HK holiday aware)" onchange="runPlan()" />
+        <input id="planTime" type="time" value="19:30" onchange="runPlan()" />
+        <input id="planDate" type="date" onchange="runPlan()" />
         <button id="planBtn" class="btn" onclick="runPlan()">When to get ticket?</button>
       </div>
       <div id="planResult" class="sub" style="margin:0;color:var(--text);"></div>
@@ -1140,10 +1130,17 @@ function applyStaticI18n() {
   document.getElementById('search').placeholder = s.searchPlaceholder;
   document.getElementById('refreshBtn').textContent = s.refresh;
   document.getElementById('nearMeBtn').textContent = sortNearMe ? s.nearest : s.nearMe;
-  const sel = document.getElementById('planDay');
-  for (const opt of sel.options) {
-    if (s.days[opt.value]) opt.textContent = s.days[opt.value];
-  }
+}
+
+function getTodayHkIso() {
+  if (currentHkDate) return currentHkDate;
+  const hk = new Date(Date.now() + 8 * 3600 * 1000);
+  return hk.toISOString().slice(0, 10);
+}
+
+function ensurePlanDateDefault() {
+  const el = document.getElementById('planDate');
+  if (el && !el.value) el.value = getTodayHkIso();
 }
 
 function storePrimaryName(s) {
@@ -1469,12 +1466,10 @@ function closePanel() {
 async function runPlan() {
   if (!selectedStore) return;
   const tr = t();
+  ensurePlanDateDefault();
   const target = document.getElementById('planTime').value || '19:30';
-  const day = document.getElementById('planDay').value || 'today';
-  const dateVal = document.getElementById('planDate').value || '';
-  const qs = dateVal
-    ? `target_time=${encodeURIComponent(target)}&date=${encodeURIComponent(dateVal)}`
-    : `target_time=${encodeURIComponent(target)}&day=${encodeURIComponent(day)}`;
+  const dateVal = document.getElementById('planDate').value || getTodayHkIso();
+  const qs = `target_time=${encodeURIComponent(target)}&date=${encodeURIComponent(dateVal)}`;
   const res = await fetch(`/stores/${selectedStore.store_id}/plan?${qs}`);
   const d = await res.json();
   const el = document.getElementById('planResult');
@@ -1542,6 +1537,7 @@ async function checkTicket() {
 }
 
 applyStaticI18n();
+ensurePlanDateDefault();
 loadStores();
 setInterval(loadStores, 60000);
 </script>
