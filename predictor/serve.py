@@ -371,7 +371,7 @@ class PredictorState:
                     self.db_url,
                     output_path=self.model_path,
                     days=self.lookback_days,
-                    cal_days=2,
+                    cal_days=7,
                 )
                 self.bundle = bundle
                 self._last_retrain_date_hk = datetime.now(HK_TZ).strftime("%Y-%m-%d")
@@ -1020,7 +1020,13 @@ const I18N = {
       `Ticket <strong>#${t}</strong> (${ahead} groups ahead): Expected <strong>${w} min</strong> (around <strong>${eta} HKT</strong>) · Likely window: ${w20}–${w80} min (${e20}–${e80}).`,
     ticketCalledSentence: (t, cur) => `Ticket <strong>#${t}</strong> has already been called (now calling #${cur}).`,
     rain: 'rain',
-    modelLbl: (v, mae, appMae) => `📊 Model v${v}: ${mae}m MAE${appMae != null ? ' vs App ' + appMae + 'm' : ''}`,
+    modelLbl: (v, mae, appMae) => {
+      if (appMae != null && appMae > 0) {
+        const pct = Math.round(100 * (appMae - mae) / appMae);
+        return `📊 Model v${v}: ${mae.toFixed(1)}m MAE · ${pct}% better than App`;
+      }
+      return `📊 Model v${v}: ${mae.toFixed(1)}m MAE`;
+    },
   },
   zh: {
     title: '🍣 壽司郎攞飛攻略',
@@ -1076,7 +1082,13 @@ const I18N = {
       `飛仔 <strong>#${t}</strong>（前面仲有 ${ahead} 組）：預計仲要等 <strong>${w} 分鐘</strong>（約 <strong>${eta} HKT</strong>）· 預算範圍：${w20}–${w80} 分鐘（${e20}–${e80}）。`,
     ticketCalledSentence: (t, cur) => `飛仔 <strong>#${t}</strong> 已經叫咗號（現正叫到 #${cur}）。`,
     rain: '降雨',
-    modelLbl: (v, mae, appMae) => `📊 模型 v${v}：平均誤差 ${mae} 分鐘${appMae != null ? '（官方App ' + appMae + ' 分鐘）' : ''}`,
+    modelLbl: (v, mae, appMae) => {
+      if (appMae != null && appMae > 0) {
+        const pct = Math.round(100 * (appMae - mae) / appMae);
+        return `📊 模型 v${v}：誤差 ${mae.toFixed(1)} 分鐘 · 比官方App準 ${pct}%`;
+      }
+      return `📊 模型 v${v}：誤差 ${mae.toFixed(1)} 分鐘`;
+    },
   }
 };
 

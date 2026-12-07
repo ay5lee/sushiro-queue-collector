@@ -105,14 +105,15 @@ def train_production_bundle(
     *,
     output_path: Path | None = None,
     days: int | None = 60,
-    cal_days: int = 2,
+    cal_days: int = 7,
     max_iter: int = 250,
     target_mode: str = "rate",
 ) -> dict[str, Any]:
-    """Train a production Model v2 bundle on Postgres snapshots and optionally save it.
+    """Train a production Model v2+ bundle on Postgres snapshots and optionally save it.
 
     Uses all available days (up to `days`) for `fit + cal` (val_days=0) so live
-    serving benefits from the most recent queue behavior.
+    serving benefits from the most recent queue behavior. Uses a full 7-day
+    calibration window once 14+ days are available to smooth weekday/weekend swings.
     """
     import joblib
     import numpy as np
@@ -131,7 +132,13 @@ def train_production_bundle(
         all_rows.extend(build_feature_rows_for_store_day(pts))
 
     distinct_days = sorted({r.hk_date for r in all_rows})
-    eff_cal_days = min(cal_days, max(0, len(distinct_days) - 2))
+    n_days = len(distinct_days)
+    if n_days >= 14:
+        eff_cal_days = min(cal_days, n_days - 7)
+    elif n_days >= 6:
+        eff_cal_days = min(cal_days, max(2, n_days // 3))
+    else:
+        eff_cal_days = max(0, n_days - 2)
     fit_rows, cal_rows, _, fit_dates, cal_dates, _ = split_fit_cal_val(
         all_rows, cal_days=eff_cal_days, val_days=0
     )
@@ -193,9 +200,13 @@ def train_production_bundle(
                 if cal_rows[i].app_wait_min is not None
             ]
         )
+        cal_gain_pct = None
+        if m_cal and m_app_cal and m_app_cal.mae > 0:
+            cal_gain_pct = round(100.0 * (m_app_cal.mae - m_cal.mae) / m_app_cal.mae, 1)
         cal_metrics = {
             "cal_p50_mae": round(m_cal.mae, 2) if m_cal else None,
             "cal_app_mae": round(m_app_cal.mae, 2) if m_app_cal else None,
+            "cal_gain_pct": cal_gain_pct,
             "cal_p80_cov_pct": round(float(np.mean(y_cal <= cal_p80)) * 100.0, 1),
         }
 
