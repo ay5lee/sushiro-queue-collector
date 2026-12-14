@@ -1,0 +1,14 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  scan:
+    uses: ay5lee/ci-workflows/.github/workflows/repo-security.yml@v1
+    with:
+      severity: CRITICAL,HIGH
+      fail-on-findings: false

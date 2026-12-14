@@ -46,7 +46,8 @@ class QueuePoller:
         while True:
             loop_started = time.monotonic()
             try:
-                await self._maybe_pause_for_hours()
+                if await self._maybe_pause_for_hours():
+                    continue
                 await self._maybe_sync_stores()
                 await self.run_sweep()
             except Exception:
@@ -64,9 +65,9 @@ class QueuePoller:
             )
             await asyncio.sleep(sleep_for)
 
-    async def _maybe_pause_for_hours(self) -> None:
+    async def _maybe_pause_for_hours(self) -> bool:
         if self.settings.force_poll:
-            return
+            return False
 
         store_ids = self.db.list_active_store_ids()
         if any_store_within_hours(
@@ -74,7 +75,7 @@ class QueuePoller:
             self.default_hours,
             self.settings.store_hours_overrides,
         ):
-            return
+            return False
 
         wait = seconds_until_next_open(self.default_hours)
         # Cap sleep chunks so FORCE_POLL / config changes can take effect.
@@ -89,6 +90,7 @@ class QueuePoller:
             default_close=self.settings.default_close_time,
         )
         await asyncio.sleep(chunk)
+        return True
 
     async def _maybe_sync_stores(self) -> None:
         due = (
@@ -96,9 +98,9 @@ class QueuePoller:
             >= self.settings.store_sync_interval_seconds
         )
         if due:
-            await self.sync_stores(reason="interval")
+            await self.sync_stores(reason="interval", persist=True)
 
-    async def sync_stores(self, reason: str) -> list[str]:
+    async def sync_stores(self, reason: str, *, persist: bool = True) -> list[str]:
         result = await self.client.fetch_storelist()
         if not result.ok or result.data is None:
             log_extra(
@@ -113,7 +115,11 @@ class QueuePoller:
 
         raw_stores = normalize_storelist(result.data)
         mapped = [map_store(item) for item in raw_stores]
-        store_ids = self.db.upsert_stores(mapped)
+        if persist:
+            store_ids = self.db.upsert_stores(mapped)
+            self._last_store_sync = time.monotonic()
+        else:
+            store_ids = [row.store_id for row in mapped]
         self._store_wait_cache = {
             row.store_id: {
                 "wait_minutes": row.wait_minutes,
@@ -123,19 +129,20 @@ class QueuePoller:
             }
             for row in mapped
         }
-        self._last_store_sync = time.monotonic()
         log_extra(
             logger,
             logging.INFO,
             "store_sync_ok",
             reason=reason,
+            persist=persist,
             store_count=len(store_ids),
         )
         return store_ids
 
     async def run_sweep(self) -> None:
-        # Refresh wait fields cheaply via one storelist call each sweep.
-        await self.sync_stores(reason="sweep_wait_refresh")
+        # Refresh wait fields cheaply via one storelist call each sweep (in-memory only;
+        # full DB upserts happen on STORE_SYNC_INTERVAL_SECONDS cadence).
+        await self.sync_stores(reason="sweep_wait_refresh", persist=False)
         store_ids = self.db.list_active_store_ids()
         if not store_ids:
             log_extra(logger, logging.WARNING, "no_active_stores")
