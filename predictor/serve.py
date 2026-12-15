@@ -253,15 +253,11 @@ def _fetch_recent_store_points(
     day_start_hk = now_hk.replace(hour=0, minute=0, second=0, microsecond=0)
     cutoff = max(day_start_hk, now_hk - timedelta(minutes=lookback_minutes))
 
-    where = "WHERE error IS NULL AND polled_at >= %(cutoff)s"
-    params: dict[str, Any] = {"cutoff": cutoff}
-    if store_id is not None:
-        where += " AND store_id = %(store_id)s"
-        params["store_id"] = store_id
+    params: dict[str, Any] = {"cutoff": cutoff, "store_id": store_id}
 
     with pool.connection() as conn:
         rows = conn.execute(
-            f"""
+            """
             SELECT
                 store_id,
                 polled_at,
@@ -289,7 +285,9 @@ def _fetch_recent_store_points(
                          THEN jsonb_array_length(raw_json->'groupqueues'->'reservationBoothQueue') ELSE 0 END
                 ) AS reservation_active
             FROM queue_snapshots
-            {where}
+            WHERE error IS NULL
+              AND polled_at >= %(cutoff)s
+              AND (%(store_id)s::text IS NULL OR store_id = %(store_id)s)
             ORDER BY store_id, polled_at
             """,
             params,

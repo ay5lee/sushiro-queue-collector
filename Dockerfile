@@ -17,4 +17,7 @@ COPY predictor ./predictor
 COPY scripts ./scripts
 COPY sql ./sql
 
+RUN useradd -r -u 10001 appuser && chown -R appuser:appuser /app
+USER appuser
+
 CMD ["python", "-m", "poller"]

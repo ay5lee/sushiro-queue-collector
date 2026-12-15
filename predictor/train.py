@@ -333,11 +333,7 @@ def _fetch_snapshots_and_stores(
     import psycopg
     from psycopg.rows import dict_row
 
-    where = "WHERE error IS NULL"
-    params: dict[str, Any] = {}
-    if days is not None:
-        where += " AND polled_at >= now() - make_interval(days => %(days)s)"
-        params["days"] = days
+    params: dict[str, Any] = {"days": days}
 
     with psycopg.connect(db_url, row_factory=dict_row) as conn:
         store_rows = conn.execute(
@@ -346,7 +342,7 @@ def _fetch_snapshots_and_stores(
         stores = {r["store_id"]: dict(r) for r in store_rows}
 
         snap_rows = conn.execute(
-            f"""
+            """
             SELECT
                 store_id,
                 polled_at,
@@ -374,7 +370,8 @@ def _fetch_snapshots_and_stores(
                          THEN jsonb_array_length(raw_json->'groupqueues'->'reservationBoothQueue') ELSE 0 END
                 ) AS reservation_active
             FROM queue_snapshots
-            {where}
+            WHERE error IS NULL
+              AND (%(days)s::int IS NULL OR polled_at >= now() - make_interval(days => %(days)s))
             ORDER BY store_id, polled_at
             """,
             params,
