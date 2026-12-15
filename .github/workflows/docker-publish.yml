@@ -11,6 +11,12 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: "Deploy target override (default uses DEPLOY_TARGET repo variable or portainer)"
+        type: choice
+        default: default
+        options: [default, portainer, dockhand, none]
 
 env:
   REGISTRY: ghcr.io
@@ -66,18 +72,13 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,scope=${{ matrix.name }},mode=max
 
-  trigger-portainer:
+  deploy:
     needs: build-and-push
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
-    steps:
-      - name: Trigger Portainer stack webhook
-        env:
-          PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
-        run: |
-          if [ -z "$PORTAINER_WEBHOOK_URL" ]; then
-            echo "PORTAINER_WEBHOOK_URL secret not set; skipping webhook."
-            exit 0
-          fi
-          curl -fsS -X POST "$PORTAINER_WEBHOOK_URL"
-          echo "Portainer webhook triggered successfully."
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    uses: ay5lee/ci-workflows/.github/workflows/deploy-webhook.yml@v1
+    with:
+      target: ${{ (inputs.deploy_target != '' && inputs.deploy_target != 'default' && inputs.deploy_target) || vars.DEPLOY_TARGET || 'portainer' }}
+    secrets:
+      PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+      DOCKHAND_WEBHOOK_URL: ${{ secrets.DOCKHAND_WEBHOOK_URL }}
+      DOCKHAND_WEBHOOK_SECRET: ${{ secrets.DOCKHAND_WEBHOOK_SECRET }}
