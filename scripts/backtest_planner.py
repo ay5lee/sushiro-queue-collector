@@ -101,15 +101,11 @@ def main() -> int:
         print("ERROR: psycopg is not installed.", file=sys.stderr)
         return 1
 
-    where = "WHERE error IS NULL"
-    params: dict[str, Any] = {}
-    if args.days is not None:
-        where += " AND polled_at >= now() - make_interval(days => %(days)s)"
-        params["days"] = args.days
+    params: dict[str, Any] = {"days": args.days}
 
     with psycopg.connect(db_url, row_factory=dict_row) as conn:
         rows = conn.execute(
-            f"""
+            """
             SELECT
                 store_id,
                 polled_at,
@@ -129,7 +125,8 @@ def main() -> int:
                 END AS waiting_group,
                 raw_json->'storelist'->>'storeStatus' AS store_status
             FROM queue_snapshots
-            {where}
+            WHERE error IS NULL
+              AND (%(days)s::int IS NULL OR polled_at >= now() - make_interval(days => %(days)s))
             ORDER BY store_id, polled_at
             """,
             params,

@@ -74,14 +74,10 @@ def _fmt_metrics(label: str, m: ErrorMetrics | None) -> str:
 
 
 def _query_overview(conn: psycopg.Connection[Any], days: int | None) -> dict[str, Any]:
-    where = ""
-    params: dict[str, Any] = {}
-    if days is not None:
-        where = "WHERE polled_at >= now() - make_interval(days => %(days)s)"
-        params["days"] = days
+    params: dict[str, Any] = {"days": days}
 
     row = conn.execute(
-        f"""
+        """
         SELECT
             COUNT(*)                                         AS total_rows,
             COUNT(DISTINCT store_id)                         AS stores_polled,
@@ -93,7 +89,7 @@ def _query_overview(conn: psycopg.Connection[Any], days: int | None) -> dict[str
             COUNT(*) FILTER (WHERE error IS NULL AND called_number IS NULL) AS null_called,
             COUNT(*) FILTER (WHERE error IS NULL AND queue_number IS NULL)  AS null_queue
         FROM queue_snapshots
-        {where}
+        WHERE (%(days)s::int IS NULL OR polled_at >= now() - make_interval(days => %(days)s))
         """,
         params,
     ).fetchone()
@@ -142,14 +138,10 @@ def _query_stores(conn: psycopg.Connection[Any]) -> dict[str, dict[str, Any]]:
 def _query_snapshots(
     conn: psycopg.Connection[Any], days: int | None
 ) -> list[SnapshotPoint]:
-    where = "WHERE error IS NULL"
-    params: dict[str, Any] = {}
-    if days is not None:
-        where += " AND polled_at >= now() - make_interval(days => %(days)s)"
-        params["days"] = days
+    params: dict[str, Any] = {"days": days}
 
     rows = conn.execute(
-        f"""
+        """
         SELECT
             store_id,
             polled_at,
@@ -177,7 +169,8 @@ def _query_snapshots(
                      THEN jsonb_array_length(raw_json->'groupqueues'->'reservationBoothQueue') ELSE 0 END
             ) AS reservation_active
         FROM queue_snapshots
-        {where}
+        WHERE error IS NULL
+          AND (%(days)s::int IS NULL OR polled_at >= now() - make_interval(days => %(days)s))
         ORDER BY store_id, polled_at
         """,
         params,
