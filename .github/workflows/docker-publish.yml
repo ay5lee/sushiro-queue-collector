@@ -10,6 +10,9 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  schedule:
+    # Weekly OS security rebuild (Sundays 02:00 UTC / 10:00 HKT, before daily GHCR scan)
+    - cron: "0 2 * * 0"
   workflow_dispatch:
     inputs:
       deploy_target:
@@ -17,6 +20,10 @@ on:
         type: choice
         default: default
         options: [default, portainer, dockhand, none]
+      no_cache:
+        description: "Rebuild without Docker layer cache (pulls fresh OS security updates)"
+        type: boolean
+        default: false
 
 env:
   REGISTRY: ghcr.io
@@ -69,6 +76,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          no-cache: ${{ github.event_name == 'schedule' || inputs.no_cache == true }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,scope=${{ matrix.name }},mode=max
 
